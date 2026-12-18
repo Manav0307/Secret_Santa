@@ -58,6 +58,10 @@ class DrawInProgress(SantaError):
     status, code, default_message = 409, "DRAW_IN_PROGRESS", "A draw is already in progress."
 
 
+class DrawInvalid(SantaError):
+    status, code, default_message = 409, "DRAW_INVALID", "The draw is out of date and is being recalculated."
+
+
 class RestrictionLimit(SantaError):
     status, code, default_message = 409, "RESTRICTION_LIMIT", "You can have at most 3 restrictions."
 

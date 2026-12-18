@@ -143,7 +143,7 @@ def _view(access: auth.ExchangeAccess) -> dict:
         "participationStatus": part_status,
         "can": views.viewer_can(meta, access.is_organizer, part_status),
     }
-    view["draw"] = None  # added with the draw engine (Phase 4)
+    view["draw"] = views.draw_summary(meta)  # never the mapping
     if access.is_organizer and meta["status"] == sm.REGISTRATION:
         view["inviteCode"] = meta["inviteCode"]
         view["inviteUrl"] = _invite_url(meta["inviteCode"])

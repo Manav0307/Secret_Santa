@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend. Phases 1-3: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  Secret Santa backend. Phases 1-4: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
   shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs,
-  event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep).
+  event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep),
+  solver container and draw lifecycle.
 
 Parameters:
   Stage:
@@ -30,12 +31,10 @@ Mappings:
 
 Globals:
   Function:
-    Runtime: python3.13
     Architectures: [x86_64]
     Tracing: Active
     MemorySize: 512
     Timeout: 10
-    Layers: [!Ref CommonLayer]
     Environment:
       Variables:
         STAGE: !Ref Stage
@@ -75,6 +74,27 @@ Resources:
           - Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:secretsanta/${Stage}/cursor-key-*"
+
+  AssignmentCleanupFencePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: fn-scheduler - may only DELETE ASSIGN# items (abandoned staging draws), never read or write them.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/SecretSanta-${Stage}*"
+            Condition:
+              ForAnyValue:StringLike:
+                dynamodb:LeadingKeys: ["ASSIGN#*"]
 
   AssignmentFencePolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -313,6 +333,8 @@ Resources:
       Description: Cognito PostConfirmation -> create USER#<sub>/PROFILE
       CodeUri: functions/auth_sync/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       MemorySize: 256
       Timeout: 5
       LoggingConfig:
@@ -341,6 +363,8 @@ Resources:
       Description: GET /health, /me, /me/exchanges (design 3.1)
       CodeUri: functions/api_me/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       Timeout: 15
       LoggingConfig:
         LogGroup: !Ref ApiMeLogGroup
@@ -380,6 +404,8 @@ Resources:
       Description: Exchanges, participants, invites, audit (design 3.2)
       CodeUri: functions/api_exchanges/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       LoggingConfig:
         LogGroup: !Ref ApiExchangesLogGroup
         LogFormat: JSON
@@ -425,6 +451,8 @@ Resources:
       Description: Invite preview, join/rejoin, confirm, withdraw (design 3.3)
       CodeUri: functions/api_membership/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       LoggingConfig:
         LogGroup: !Ref ApiMembershipLogGroup
         LogFormat: JSON
@@ -455,9 +483,11 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub fn-api-wishlist-${Stage}
-      Description: My wishlist (design 3.4); assignment and gift plan arrive in Phase 4
+      Description: My wishlist, my assignment, my gift plan (design 3.4)
       CodeUri: functions/api_wishlist/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       LoggingConfig:
         LogGroup: !Ref ApiWishlistLogGroup
         LogFormat: JSON
@@ -470,6 +500,50 @@ Resources:
         PutWishlist:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/exchanges/{id}/wishlist" }
+        MyAssignment:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/my-assignment" }
+        GetGiftPlan:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/gift-plan" }
+        PutGiftPlan:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/exchanges/{id}/gift-plan" }
+
+  ApiDrawLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-draw-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiDrawFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-draw-${Stage}
+      Description: Draw lifecycle for the organizer - start, status, finalize, complete (design 3.6). No mapping.
+      CodeUri: functions/api_draw/
+      Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
+      LoggingConfig:
+        LogGroup: !Ref ApiDrawLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        StartDraw:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/draw" }
+        GetDraw:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/draw" }
+        Finalize:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/finalize" }
+        Complete:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/complete" }
 
   ApiRestrictionsLogGroup:
     Type: AWS::Logs::LogGroup
@@ -484,6 +558,8 @@ Resources:
       Description: My restrictions (design 3.5)
       CodeUri: functions/api_restrictions/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       LoggingConfig:
         LogGroup: !Ref ApiRestrictionsLogGroup
         LogFormat: JSON
@@ -500,6 +576,30 @@ Resources:
         Delete:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/exchanges/{id}/restrictions/{rid}" }
+
+  # ---------------------------------------------------------------- solver (Phase 4)
+  SolverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-solver-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  SolverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-solver-${Stage}
+      Description: Matching solver (design 6.1, 5.2); container image, no database access
+      PackageType: Image
+      MemorySize: 2048
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref SolverLogGroup
+        LogFormat: JSON
+      Policies: []
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: ./solver
+      DockerTag: python3.13-v1
 
   # ---------------------------------------------------------------- event backbone (Phase 3)
   EngineDLQ:
@@ -573,6 +673,8 @@ Resources:
       Description: Table stream (EVT# inserts only) -> engine FIFO queue (design 1, 2)
       CodeUri: functions/stream_router/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       MemorySize: 256
       Timeout: 30
       LoggingConfig:
@@ -583,6 +685,7 @@ Resources:
           ENGINE_QUEUE_URL: !Ref EngineQueue
           STREAM_FAILURES_QUEUE_URL: !Ref StreamFailuresQueue
       Policies:
+        - !Ref AssignmentFencePolicy
         - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
         - SQSSendMessagePolicy: { QueueName: !GetAtt StreamFailuresQueue.QueueName }
       Events:
@@ -619,6 +722,8 @@ Resources:
       Description: Serialized per-exchange workflow engine (design 5.1)
       CodeUri: functions/exchange_engine/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       Timeout: 120          # queue visibility timeout (720 s) is 6x this
       LoggingConfig:
         LogGroup: !Ref ExchangeEngineLogGroup
@@ -629,9 +734,15 @@ Resources:
           ENGINE_QUEUE_ARN: !GetAtt EngineQueue.Arn
           SCHEDULE_GROUP: !Ref EngineScheduleGroup
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerRole.Arn
+          SOLVER_FUNCTION_NAME: !Ref SolverFunction
       Policies:
-        - !Ref ApiTableAccessPolicy   # no ASSIGN# fence: the engine writes assignments from Phase 4
+        - !Ref ApiTableAccessPolicy   # no ASSIGN# fence: the engine stages and reads assignments
         - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
+        - LambdaInvokePolicy: { FunctionName: !Ref SolverFunction }
+        - Statement:
+            - Effect: Allow   # staging writes all assignments of a draw in batches of 25
+              Action: dynamodb:BatchWriteItem
+              Resource: !GetAtt Table.Arn
         - Statement:
             - Effect: Allow
               Action:
@@ -669,6 +780,8 @@ Resources:
       Description: 5-minute overdue-deadline sweep and daily jobs (design 5.4)
       CodeUri: functions/scheduler/
       Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
       MemorySize: 256
       Timeout: 60
       LoggingConfig:
@@ -679,7 +792,7 @@ Resources:
           ENGINE_QUEUE_URL: !Ref EngineQueue
       Policies:
         - !Ref ApiTableAccessPolicy
-        - !Ref AssignmentFencePolicy
+        - !Ref AssignmentCleanupFencePolicy   # may delete abandoned staging ASSIGN# items, nothing else
         - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
       Events:
         Sweep:

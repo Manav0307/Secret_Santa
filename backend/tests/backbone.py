@@ -1,0 +1,116 @@
+"""Pipeline test plumbing: API -> EVT# -> (simulated stream) -> router -> engine FIFO (moto) -> engine.
+
+The `bb` fixture (in conftest.py) gives moto SQS + EventBridge Scheduler and a local solver
+behind a fake Lambda client. DynamoDB stays on DynamoDB Local.
+"""
+
+import importlib.util
+import io
+import json
+from datetime import timedelta
+
+from boto3.dynamodb.types import TypeSerializer
+
+from santa import clock, db, schedules
+from tests.conftest import BACKEND, FakeContext, load_function
+from tests.helpers import create_exchange, items, join, join_and_confirm, make_user
+
+_ser = TypeSerializer()
+ROUTER = load_function("stream_router")
+ENGINE = load_function("exchange_engine")
+SCHEDULER = load_function("scheduler")
+GROUP = "secret-santa-test"
+
+_spec = importlib.util.spec_from_file_location("solver_app_bb", BACKEND / "solver" / "app.py")
+SOLVER = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(SOLVER)
+
+
+class LocalSolver:
+    """Stands in for `lambda.invoke(fn-solver)`; counts calls and can be made to fail."""
+
+    def __init__(self):
+        self.calls = 0
+        self.fail = False
+
+    def invoke(self, FunctionName, InvocationType, Payload):  # noqa: N803 (boto3 signature)
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("solver unavailable (test)")
+        out = SOLVER.handler(json.loads(Payload), None)
+        return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(out).encode())}
+
+
+def stream_record(item: dict, seq: int) -> dict:
+    return {"eventID": f"e{seq}", "eventName": "INSERT", "dynamodb": {
+        "Keys": {"PK": {"S": item["PK"]}, "SK": {"S": item["SK"]}},
+        "NewImage": {k: _ser.serialize(db.to_dynamo(v)) for k, v in item.items()},
+        "SequenceNumber": str(seq)}}
+
+
+def route_new_events(bb, exchange_id: str) -> dict:
+    """Feed EVT# items not yet seen through the router, as the stream would."""
+    new = [e for e in items(exchange_id, "EVT#") if e["SK"] not in bb.routed]
+    bb.routed |= {e["SK"] for e in new}
+    return ROUTER.handler({"Records": [stream_record(e, i) for i, e in enumerate(new)]}, FakeContext())
+
+
+def receive_all(bb, url) -> list[dict]:
+    out = []
+    while True:
+        msgs = bb.sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10,
+                                      AttributeNames=["All"]).get("Messages", [])
+        if not msgs:
+            return out
+        for m in msgs:
+            out.append(m)
+            bb.sqs.delete_message(QueueUrl=url, ReceiptHandle=m["ReceiptHandle"])
+
+
+def run_engine(bodies: list[str]) -> None:
+    for b in bodies:  # BatchSize 1, like the real event source mapping
+        ENGINE.handler({"Records": [{"body": b}]}, FakeContext())
+
+
+def pump(bb, exchange_id: str, rounds: int = 8) -> None:
+    """Route events and run the engine until nothing new happens."""
+    for _ in range(rounds):
+        route_new_events(bb, exchange_id)
+        msgs = receive_all(bb, bb.engine_url)
+        if not msgs:
+            return
+        run_engine([m["Body"] for m in msgs])
+
+
+def schedule_names(bb, exchange_id: str | None = None) -> list[str]:
+    resp = bb.sch.list_schedules(GroupName=GROUP)
+    names = sorted(s["Name"] for s in resp["Schedules"])
+    if exchange_id:
+        names = [n.removeprefix(f"ex-{exchange_id}-") for n in names if n.startswith(f"ex-{exchange_id}-")]
+    return names
+
+
+def fire(bb, exchange_id: str, kind: str) -> None:
+    """Deliver what the schedule `ex-<id>-<kind>` would send, then let the pipeline settle."""
+    s = bb.sch.get_schedule(Name=schedules.name(exchange_id, kind), GroupName=GROUP)
+    run_engine([s["Target"]["Input"]])
+    pump(bb, exchange_id)
+
+
+def at(iso: str, minutes: int = 0) -> None:
+    clock.set_now(clock.parse(iso) + timedelta(minutes=minutes))
+
+
+def setup_exchange(bb, active: int, joined_only: int = 0, **overrides) -> dict:
+    """Organizer 'org' (participating) + active-1 confirmed users a0.. + joined-only users j0.."""
+    make_user("org")
+    ex = create_exchange("org", **overrides)
+    for i in range(active - 1):
+        make_user(f"a{i}")
+        join_and_confirm(f"a{i}", ex)
+    for i in range(joined_only):
+        make_user(f"j{i}")
+        status, body, _ = join(f"j{i}", ex["inviteCode"])
+        assert status == 201, body
+    pump(bb, ex["id"])
+    return ex

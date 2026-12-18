@@ -17,6 +17,9 @@ STREAM_FAILURES_QUEUE_URL = os.environ.get("STREAM_FAILURES_QUEUE_URL", "")
 SCHEDULE_GROUP = os.environ.get("SCHEDULE_GROUP", f"secret-santa-{STAGE}")
 SCHEDULER_ROLE_ARN = os.environ.get("SCHEDULER_ROLE_ARN", "")
 
+# Draw engine (Phase 4)
+SOLVER_FUNCTION_NAME = os.environ.get("SOLVER_FUNCTION_NAME", f"fn-solver-{STAGE}")
+
 # Per-user limits (design §3.1)
 MAX_ORGANIZED_ACTIVE = 10
 MAX_PARTICIPATING_ACTIVE = 25

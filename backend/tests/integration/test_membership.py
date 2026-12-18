@@ -98,11 +98,11 @@ def test_withdraw_unconfirmed_participant(users):
     assert (m["joinedCount"], m["activeCount"], m["withdrawnCount"]) == (1, 1, 1)
 
 
-def test_withdraw_outside_registration_is_invalid_phase(users):
+def test_withdraw_after_the_draw_is_locked_is_invalid_phase(users):
     ex = create_exchange()
     join_and_confirm("alice", ex)
     db.table().update_item(Key={"PK": keys.ex_pk(ex["id"]), "SK": "META"}, UpdateExpression="SET #s = :s",
-                           ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "PLANNING"})
+                           ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "FINALIZED"})
     s, body, _ = MEMBERSHIP.call("POST", f"/exchanges/{ex['id']}/withdraw", "alice")
     assert s == 409 and body["error"]["code"] == "INVALID_PHASE"
 

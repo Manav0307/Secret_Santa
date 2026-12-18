@@ -27,3 +27,7 @@ def scheduler():
 
 def sqs():
     return client("sqs")
+
+
+def lambda_():
+    return client("lambda")

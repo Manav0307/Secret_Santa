@@ -1,0 +1,4 @@
+numpy==2.5.5
+scipy==1.18.1
+# CP-SAT relaxation (design §6.2) is used from Phase 5; pinned now so the image is stable.
+ortools==9.15.6755

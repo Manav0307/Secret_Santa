@@ -3,3 +3,7 @@ boto3
 moto[secretsmanager,cognitoidp]
 pytest
 ruff
+
+# solver (Phase 4); ortools joins in Phase 5
+numpy==2.5.5
+scipy==1.18.1

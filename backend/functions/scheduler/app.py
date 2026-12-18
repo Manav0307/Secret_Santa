@@ -9,7 +9,7 @@
 
 from aws_lambda_powertools import Tracer
 
-from santa import clock, db, keys, schedules
+from santa import clock, db, draws, keys, schedules
 from santa import state_machine as sm
 from santa.log import get_logger
 
@@ -65,6 +65,32 @@ def sweep() -> int:
     return sent
 
 
+def cleanup_staging() -> int:
+    """Delete draws left in 'staging' for over an hour by a crashed engine run (design §5.4, §7.5).
+
+    Staged draws are never read (readers follow META.currentDrawVersion), so this is housekeeping.
+    This role may only *delete* ASSIGN# items (see AssignmentCleanupFencePolicy).
+    """
+    cleaned = 0
+    for status in (sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING):
+        exchange_ids = [ex_id for ex_id, _ in _due(status, "~")]
+        metas = db.batch_get([(keys.ex_pk(x), keys.META) for x in exchange_ids], consistent=False)
+        for meta in metas.values():
+            nxt = int(meta.get("nextDrawVersion") or 1)
+            draw = db.get(meta["PK"], keys.draw_sk(nxt), consistent=False)
+            if not draw or not draws.staging_is_abandoned(draw):
+                continue
+            for pid in draw.get("participantIds", []):
+                db.table().delete_item(Key={"PK": keys.assign_pk(meta["exchangeId"], pid), "SK": keys.draw_sk(nxt)})
+            db.table().delete_item(Key={"PK": meta["PK"], "SK": keys.draw_sk(nxt)},
+                                   ConditionExpression="#s = :staging", ExpressionAttributeNames={"#s": "status"},
+                                   ExpressionAttributeValues={":staging": "staging"})
+            cleaned += 1
+            logger.info("abandoned staging draw deleted", extra={"exchangeId": meta["exchangeId"],
+                                                                  "drawVersion": nxt})
+    return cleaned
+
+
 def reset_invite_counters() -> int:
     reset = 0
     for exchange_id, _ in _due(sm.REGISTRATION, "~"):  # every exchange in registration
@@ -90,6 +116,6 @@ def handler(event, context):
     if job == "daily":
         result = {"job": job, "inviteCountersReset": reset_invite_counters()}
     else:
-        result = {"job": "sweep", "sent": sweep()}
+        result = {"job": "sweep", "sent": sweep(), "stagingCleaned": cleanup_staging()}
     logger.info("scheduler run done", extra=result)
     return result

@@ -1,7 +1,7 @@
 """fn-api-membership: invite preview, join / rejoin, confirm, withdraw (design §3.3, §7.5).
 
-Phase 2 scope: registration-phase actions. Withdrawal during planning (with redraw) is added
-with the draw engine in Phase 4.
+Withdrawal works in registration and, from Phase 4, during planning (it marks the draw stale
+and the engine runs a minimum-change redraw). Once the draw is locked (FINALIZED) it's closed.
 """
 
 import re
@@ -10,7 +10,7 @@ from aws_lambda_powertools import Tracer
 from aws_lambda_powertools.logging import correlation_paths
 from pydantic import Field
 
-from santa import api, audit, auth, clock, config, db, ids, keys, profiles, views
+from santa import api, audit, auth, clock, config, db, events, ids, keys, profiles, views
 from santa import state_machine as sm
 from santa.errors import (
     AlreadyMember,
@@ -224,9 +224,10 @@ def withdraw(exchange_id: str):
     pid = auth.require_member(access)
     body = api.parse_body(app, WithdrawBody)
     meta = access.exchange
+    if meta["status"] in PLANNING_STATUSES:
+        return _withdraw_during_planning(exchange_id, uid, pid, meta, body)
     if meta["status"] != sm.REGISTRATION:
-        # Withdrawal during planning (with a redraw) arrives with the draw engine.
-        raise InvalidPhase("Withdrawal is only possible during registration for now.")
+        raise InvalidPhase("Assignments are locked, so you can no longer withdraw. Contact the organizer.")
     if not views.registration_open(meta):
         raise InvalidPhase("Registration is closed.")
     pk = keys.ex_pk(exchange_id)
@@ -258,6 +259,57 @@ def withdraw(exchange_id: str):
     ])
     logger.info("participant withdrew", extra={"exchangeId": exchange_id})
     return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn"}
+
+
+PLANNING_STATUSES = (sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING)
+
+
+def _withdraw_during_planning(exchange_id: str, uid: str, pid: str, meta: dict, body: WithdrawBody) -> dict:
+    """Phase 2 withdrawal (design §3.3, §7.5): mark the draw stale and let the engine redraw."""
+    pk = keys.ex_pk(exchange_id)
+    part = db.get(pk, keys.part_sk(pid))
+    if part["status"] == "withdrawn":
+        return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn"}
+    if part["status"] != "active":
+        raise InvalidPhase("You're not an active participant.")
+    if meta["planningDeadline"] <= clock.now_iso():
+        raise InvalidPhase("Assignments are being locked, so you can no longer withdraw.")
+
+    now_iso = clock.now_iso()
+    part_set = "SET #status = :withdrawn, withdrawnAt = :now"
+    part_values = {":withdrawn": "withdrawn", ":now": now_iso, ":active": "active"}
+    if body.reason:
+        part_set += ", withdrawalReason = :reason"
+        part_values[":reason"] = body.reason
+    statuses = {f":st{i}": s for i, s in enumerate(PLANNING_STATUSES)}
+    db.transact([
+        db.update(pk, keys.part_sk(pid), part_set, condition="#status = :active", names={"#status": "status"},
+                  values=part_values, on_fail=VersionConflict("Your participation changed. Reload and try again.")),
+        db.update(pk, keys.META,
+                  "SET drawStale = :t, updatedAt = :now "
+                  "ADD activeCount :m1, joinedCount :m1, withdrawnCount :one, #version :one",
+                  condition=f"#status IN ({', '.join(statuses)}) AND planningDeadline > :now",
+                  names={"#status": "status", "#version": "version"},
+                  values={":t": True, ":now": now_iso, ":m1": -1, ":one": 1, **statuses},
+                  on_fail=InvalidPhase("Assignments are locked, so you can no longer withdraw.")),
+        db.update(keys.user_pk(uid), keys.PROFILE, "ADD participatingActive :m1",
+                  condition="participatingActive > :zero", values={":m1": -1, ":zero": 0},
+                  on_fail=InvalidPhase()),
+        db.put(audit.audit_item(exchange_id, "PARTICIPANT_WITHDREW", uid, {"participantId": pid,
+                                                                          "phase": "planning"})),
+        db.put(events.engine_event(exchange_id, "PARTICIPANT_WITHDREW", {"participantId": pid},
+                                   correlation_id=_correlation_id(), dedup_id=f"{exchange_id}-withdrew-{pid}")),
+    ])
+    logger.info("participant withdrew during planning", extra={"exchangeId": exchange_id})
+    return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn",
+            "message": "You've withdrawn. The draw is being updated for everyone else."}
+
+
+def _correlation_id() -> str | None:
+    try:
+        return app.current_event.request_context.request_id
+    except AttributeError:
+        return None
 
 
 @logger.inject_lambda_context(correlation_id_path=correlation_paths.API_GATEWAY_HTTP)

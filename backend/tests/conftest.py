@@ -11,6 +11,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +26,7 @@ os.environ.update({
     "AWS_SECRET_ACCESS_KEY": "test",
     "POWERTOOLS_SERVICE_NAME": "secret-santa-test",
     "POWERTOOLS_TRACE_DISABLED": "1",
+    "POWERTOOLS_METRICS_DISABLED": "true",
     "POWERTOOLS_LOG_LEVEL": "WARNING",
     "AWS_CONFIG_FILE": str(BACKEND / "tests" / ".no-aws-config"),
     "AWS_SHARED_CREDENTIALS_FILE": str(BACKEND / "tests" / ".no-aws-credentials"),
@@ -92,6 +94,41 @@ def fixed_clock():
     clock.set_now(FIXED_NOW)
     yield FIXED_NOW
     clock.set_now(None)
+
+
+@pytest.fixture
+def bb(table, monkeypatch):
+    """moto SQS + Scheduler, and the local solver, wired into the santa config (see tests/backbone.py)."""
+    import boto3
+    from moto import mock_aws
+
+    from santa import aws, config
+    from tests.backbone import GROUP, LocalSolver
+
+    with mock_aws():
+        sqs = boto3.client("sqs", region_name="ap-southeast-2")
+        engine_url = sqs.create_queue(QueueName="engine-test.fifo", Attributes={
+            "FifoQueue": "true", "ContentBasedDeduplication": "true"})["QueueUrl"]
+        failures_url = sqs.create_queue(QueueName="stream-failures-test")["QueueUrl"]
+        engine_arn = sqs.get_queue_attributes(QueueUrl=engine_url,
+                                              AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        sch = boto3.client("scheduler", region_name="ap-southeast-2")
+        sch.create_schedule_group(Name=GROUP)
+        solver = LocalSolver()
+        monkeypatch.setattr(config, "ENGINE_QUEUE_URL", engine_url)
+        monkeypatch.setattr(config, "ENGINE_QUEUE_ARN", engine_arn)
+        monkeypatch.setattr(config, "STREAM_FAILURES_QUEUE_URL", failures_url)
+        monkeypatch.setattr(config, "SCHEDULE_GROUP", GROUP)
+        monkeypatch.setattr(config, "SCHEDULER_ROLE_ARN", "arn:aws:iam::123456789012:role/scheduler-test")
+        aws.set_client("sqs", sqs)
+        aws.set_client("scheduler", sch)
+        aws.set_client("lambda", solver)
+        try:
+            yield SimpleNamespace(sqs=sqs, sch=sch, engine_url=engine_url, failures_url=failures_url,
+                                  solver=solver, routed=set())
+        finally:
+            for name in ("sqs", "scheduler", "lambda"):
+                aws.set_client(name, None)
 
 
 @pytest.fixture(autouse=True)

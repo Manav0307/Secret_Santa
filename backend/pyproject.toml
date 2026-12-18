@@ -11,10 +11,11 @@ ignore = ["S101"]  # asserts are fine in tests
 known-first-party = ["santa", "tests"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S105", "S106"]
+"tests/**" = ["S105", "S106", "S311"]  # seeded randomness in property tests
 "scripts/**" = ["S603"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
 markers = ["integration: needs DynamoDB Local on localhost:8000"]
+filterwarnings = ["ignore:No application metrics to publish"]

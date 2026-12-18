@@ -42,6 +42,8 @@ def deadline_message(exchange_id: str, kind: str, at_iso: str) -> str:
 def desired(meta: dict) -> list[tuple[str, str]]:
     """The (kind, at) schedules an exchange needs in its current state."""
     status = meta["status"]
+    if sm.is_terminal(status):
+        return []
     out: list[tuple[str, str]] = []
     auto_pending = not meta.get("drawRequestedAt") and meta.get("drawAutoStartAt")
     if status == sm.REGISTRATION:
@@ -51,6 +53,9 @@ def desired(meta: dict) -> list[tuple[str, str]]:
             out.append((DRAW_AUTOSTART, meta["drawAutoStartAt"]))
     elif status == sm.PLANNING and auto_pending:
         out.append((DRAW_AUTOSTART, meta["drawAutoStartAt"]))
+    if status != sm.FINALIZED:
+        out.append((PLANNING_CLOSE, meta["planningDeadline"]))
+    out.append((COMPLETE, sm.complete_at(meta)))
     return out
 
 
@@ -93,7 +98,7 @@ def upsert(exchange_id: str, kind: str, at_iso: str) -> str:
     return "scheduled"
 
 
-MANAGED = (REGISTRATION_CLOSE, DRAW_AUTOSTART)  # kinds sync() owns in Phase 3
+MANAGED = (REGISTRATION_CLOSE, DRAW_AUTOSTART, PLANNING_CLOSE, COMPLETE)  # kinds sync() owns
 
 
 def delete(exchange_id: str, kind: str) -> bool:

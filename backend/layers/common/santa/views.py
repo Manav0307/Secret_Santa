@@ -14,6 +14,7 @@ PHASE_LABELS = {
     sm.CANCELLED: "Cancelled",
 }
 WISHLIST_EDIT_STATUSES = (sm.REGISTRATION, sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING, sm.FINALIZED)
+PLANNING_STATUSES = (sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING)
 COUNTED = ("joined", "active")  # participant statuses that count toward limits
 
 
@@ -71,7 +72,8 @@ def viewer_can(meta: dict, is_organizer: bool, part_status: str | None) -> dict:
     return {
         "join": reg_open and part_status in (None, "withdrawn"),
         "confirm": reg_open and part_status == "joined",
-        "withdraw": reg_open and counted,  # Phase 2 withdrawal is added with the draw engine
+        "withdraw": (reg_open and counted) or (
+            part_status == "active" and status in PLANNING_STATUSES and meta["planningDeadline"] > clock.now_iso()),
         "editWishlist": counted and status in WISHLIST_EDIT_STATUSES,
         "editRestrictions": reg_open and counted,
         "viewAssignment": part_status == "active" and status in (sm.DRAW_READY, sm.FINALIZED, sm.COMPLETED),
@@ -80,5 +82,19 @@ def viewer_can(meta: dict, is_organizer: bool, part_status: str | None) -> dict:
         "manageParticipants": is_organizer and reg_open,
         "rotateInvite": is_organizer and reg_open,
         "startDraw": is_organizer and status == sm.PLANNING and not meta.get("drawRequestedAt"),
-        "finalize": is_organizer and status == sm.DRAW_READY,
+        "finalize": is_organizer and status == sm.DRAW_READY and not meta.get("drawStale"),
+        "complete": is_organizer and status == sm.FINALIZED and meta["exchangeAt"] <= clock.now_iso(),
+    }
+
+
+def draw_summary(meta: dict) -> dict | None:
+    """What any member may know about the draw: never the mapping."""
+    version = int(meta.get("currentDrawVersion") or 0)
+    if not version and not meta.get("drawRequestedAt"):
+        return None
+    return {
+        "version": version or None,
+        "requested": bool(meta.get("drawRequestedAt")),
+        "recalculating": bool(meta.get("drawStale")) and bool(version),
+        "locked": meta["status"] in (sm.FINALIZED, sm.COMPLETED),
     }

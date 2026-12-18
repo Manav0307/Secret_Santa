@@ -1,126 +1,31 @@
 """Phase 3 end to end: API -> EVT# -> stream router -> engine FIFO -> engine, plus schedules and sweep.
 
-DynamoDB is DynamoDB Local; SQS and EventBridge Scheduler are moto. The table stream is simulated
-by turning new EVT# items into stream records (the real stream filter is checked separately).
+DynamoDB is DynamoDB Local; SQS and EventBridge Scheduler are moto (fixture `bb`). The table stream
+is simulated by turning new EVT# items into stream records (the real stream filter is checked separately).
 """
 
 import json
 import re
-from datetime import timedelta
-from types import SimpleNamespace
 
-import boto3
-import pytest
-from boto3.dynamodb.types import TypeSerializer
-from moto import mock_aws
-
-from santa import aws, clock, config, db, keys, schedules
+from santa import config, keys
 from santa import state_machine as sm
-from tests.conftest import BACKEND, FakeContext, load_function
-from tests.helpers import EXCHANGES, create_exchange, items, join, join_and_confirm, make_user, meta, profile
+from tests.backbone import (
+    ROUTER,
+    SCHEDULER,
+    at,
+    fire,
+    pump,
+    receive_all,
+    route_new_events,
+    run_engine,
+    schedule_names,
+    setup_exchange,
+    stream_record,
+)
+from tests.conftest import BACKEND, FakeContext
+from tests.helpers import EXCHANGES, create_exchange, items, join, make_user, meta, profile
 
-REGION = "ap-southeast-2"
-_ser = TypeSerializer()
-ROUTER = load_function("stream_router")
-ENGINE = load_function("exchange_engine")
-SCHEDULER = load_function("scheduler")
-
-
-# ---------------------------------------------------------------- fixtures / plumbing
-@pytest.fixture
-def bb(table, monkeypatch):
-    with mock_aws():
-        sqs = boto3.client("sqs", region_name=REGION)
-        engine_url = sqs.create_queue(QueueName="engine-test.fifo", Attributes={
-            "FifoQueue": "true", "ContentBasedDeduplication": "true"})["QueueUrl"]
-        failures_url = sqs.create_queue(QueueName="stream-failures-test")["QueueUrl"]
-        engine_arn = sqs.get_queue_attributes(QueueUrl=engine_url,
-                                              AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
-        sch = boto3.client("scheduler", region_name=REGION)
-        sch.create_schedule_group(Name="secret-santa-test")
-        monkeypatch.setattr(config, "ENGINE_QUEUE_URL", engine_url)
-        monkeypatch.setattr(config, "ENGINE_QUEUE_ARN", engine_arn)
-        monkeypatch.setattr(config, "STREAM_FAILURES_QUEUE_URL", failures_url)
-        monkeypatch.setattr(config, "SCHEDULE_GROUP", "secret-santa-test")
-        monkeypatch.setattr(config, "SCHEDULER_ROLE_ARN", "arn:aws:iam::123456789012:role/scheduler-test")
-        aws.set_client("sqs", sqs)
-        aws.set_client("scheduler", sch)
-        try:
-            yield SimpleNamespace(sqs=sqs, sch=sch, engine_url=engine_url, failures_url=failures_url, routed=set())
-        finally:
-            aws.set_client("sqs", None)
-            aws.set_client("scheduler", None)
-
-
-def stream_record(item: dict, seq: int) -> dict:
-    return {"eventID": f"e{seq}", "eventName": "INSERT", "dynamodb": {
-        "Keys": {"PK": {"S": item["PK"]}, "SK": {"S": item["SK"]}},
-        "NewImage": {k: _ser.serialize(db.to_dynamo(v)) for k, v in item.items()},
-        "SequenceNumber": str(seq)}}
-
-
-def route_new_events(bb, exchange_id: str) -> dict:
-    """Feed EVT# items not yet seen through the router, as the stream would."""
-    new = [e for e in items(exchange_id, "EVT#") if e["SK"] not in bb.routed]
-    bb.routed |= {e["SK"] for e in new}
-    return ROUTER.handler({"Records": [stream_record(e, i) for i, e in enumerate(new)]}, FakeContext())
-
-
-def receive_all(bb, url) -> list[dict]:
-    out = []
-    while True:
-        msgs = bb.sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10,
-                                      AttributeNames=["All"]).get("Messages", [])
-        if not msgs:
-            return out
-        for m in msgs:
-            out.append(m)
-            bb.sqs.delete_message(QueueUrl=url, ReceiptHandle=m["ReceiptHandle"])
-
-
-def run_engine(bodies: list[str]) -> None:
-    for b in bodies:  # BatchSize 1, like the real event source mapping
-        ENGINE.handler({"Records": [{"body": b}]}, FakeContext())
-
-
-def pump(bb, exchange_id: str, rounds: int = 5) -> None:
-    """Route events and run the engine until nothing new happens."""
-    for _ in range(rounds):
-        route_new_events(bb, exchange_id)
-        msgs = receive_all(bb, bb.engine_url)
-        if not msgs:
-            return
-        run_engine([m["Body"] for m in msgs])
-
-
-def schedule_names(bb) -> list[str]:
-    resp = bb.sch.list_schedules(GroupName="secret-santa-test")
-    return sorted(s["Name"] for s in resp["Schedules"])
-
-
-def fire(bb, exchange_id: str, kind: str) -> None:
-    """Deliver what the schedule `ex-<id>-<kind>` would send."""
-    s = bb.sch.get_schedule(Name=schedules.name(exchange_id, kind), GroupName="secret-santa-test")
-    run_engine([s["Target"]["Input"]])
-    pump(bb, exchange_id)
-
-
-def at(iso: str, minutes: int = 0) -> None:
-    clock.set_now(clock.parse(iso) + timedelta(minutes=minutes))
-
-
-def setup_exchange(bb, active: int, joined_only: int = 0, **overrides) -> dict:
-    make_user("org")
-    ex = create_exchange("org", **overrides)
-    for i in range(active - 1):  # the organizer is already active
-        make_user(f"a{i}")
-        join_and_confirm(f"a{i}", ex)
-    for i in range(joined_only):
-        make_user(f"j{i}")
-        status, body, _ = join(f"j{i}", ex["inviteCode"])
-        assert status == 201, body
-    pump(bb, ex["id"])
-    return ex
+ALL_KINDS = ["complete", "draw_autostart", "planning_close", "registration_close"]
 
 
 # ---------------------------------------------------------------- stream router
@@ -165,7 +70,7 @@ def test_temporary_sqs_failure_is_reported_for_retry(bb, monkeypatch):
 # ---------------------------------------------------------------- SCHEDULE_SYNC
 def test_create_creates_registration_and_autostart_schedules(bb):
     ex = setup_exchange(bb, active=1)
-    assert schedule_names(bb) == [f"ex-{ex['id']}-draw_autostart", f"ex-{ex['id']}-registration_close"]
+    assert schedule_names(bb, ex["id"]) == ALL_KINDS
     s = bb.sch.get_schedule(Name=f"ex-{ex['id']}-registration_close", GroupName="secret-santa-test")
     assert s["ScheduleExpression"] == "at(2026-12-06T10:00:00)"
     assert s["FlexibleTimeWindow"] == {"Mode": "OFF"}
@@ -193,7 +98,7 @@ def test_past_deadline_is_sent_immediately_instead_of_scheduled(bb):
     run_engine([json.dumps({"type": "SCHEDULE_SYNC", "exchangeId": ex["id"]})])
     msgs = receive_all(bb, bb.engine_url)
     assert [json.loads(m["Body"])["type"] for m in msgs] == ["REGISTRATION_DEADLINE"]
-    assert schedule_names(bb) == [f"ex-{ex['id']}-draw_autostart"]
+    assert schedule_names(bb, ex["id"]) == ["complete", "draw_autostart", "planning_close"]
 
 
 # ---------------------------------------------------------------- REGISTRATION_DEADLINE (§9.8)
@@ -251,11 +156,11 @@ def test_draw_autostart_requests_the_draw_once(bb):
 
 def test_zero_hour_autostart_requests_the_draw_at_registration_close(bb):
     ex = setup_exchange(bb, active=3, drawAutoStartHours=0)
-    assert schedule_names(bb) == [f"ex-{ex['id']}-registration_close"]
+    assert schedule_names(bb, ex["id"]) == ["complete", "planning_close", "registration_close"]
     at("2026-12-06T10:00:00Z")
     fire(bb, ex["id"], "registration_close")
     m = meta(ex["id"])
-    assert m["status"] == sm.PLANNING and m["drawRequestedBy"] == "auto"
+    assert m["status"] == sm.DRAW_READY and m["drawRequestedBy"] == "auto"  # the draw ran (Phase 4)
 
 
 # ---------------------------------------------------------------- EXCHANGE_TERMINATED (§9.12 partial)
