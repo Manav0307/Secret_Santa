@@ -65,6 +65,19 @@ def parse_body[M: BaseModel](app: APIGatewayHttpResolver, model: type[M]) -> M:
         raise ValidationError(details=details) from None
 
 
+def header(app: APIGatewayHttpResolver, name: str) -> str | None:
+    """Case-insensitive request header lookup."""
+    name = name.lower()
+    for k, v in (app.current_event.headers or {}).items():
+        if k.lower() == name:
+            return v
+    return None
+
+
+def query_param(app: APIGatewayHttpResolver, name: str) -> str | None:
+    return (app.current_event.query_string_parameters or {}).get(name)
+
+
 def json_response(body: dict, status: int = 200, headers: dict | None = None) -> Response:
     return Response(status_code=status, content_type=content_types.APPLICATION_JSON,
                     body=_serialize(body), headers=headers or {})

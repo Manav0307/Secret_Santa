@@ -1,7 +1,7 @@
-"""fn-api-me: health check and my profile (design §3.1).
+"""fn-api-me: health check, my profile and my exchanges (design §3.1).
 
-Phase 1 routes: GET /health, GET /me, PATCH /me (profile fields only).
-Later phases add /me/exchanges, notifications, display-name propagation and DELETE /me.
+Routes: GET /health, GET /me, PATCH /me (with display-name propagation), GET /me/exchanges.
+Later phases add notifications (Phase 6) and DELETE /me (Phase 7).
 """
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
@@ -11,8 +11,9 @@ from aws_lambda_powertools.logging import correlation_paths
 from botocore.exceptions import ClientError
 from pydantic import Field, field_validator, model_validator
 
-from santa import api, auth, clock, config, db, keys, profiles
-from santa.errors import NotFound
+from santa import api, auth, clock, config, db, keys, pagination, profiles, views
+from santa import state_machine as sm
+from santa.errors import ValidationError
 from santa.log import get_logger
 from santa.models import StrictModel
 
@@ -47,6 +48,12 @@ class PatchMe(StrictModel):
         return self
 
 
+def _uid() -> str:
+    uid = auth.user_id(app.current_event)
+    logger.append_keys(userId=uid)
+    return uid
+
+
 def _profile_view(item: dict) -> dict:
     return {
         "userId": item["userId"],
@@ -65,23 +72,45 @@ def _profile_view(item: dict) -> dict:
     }
 
 
-def _load_or_create_profile(uid: str) -> dict:
-    """Read my profile; if the sign-up trigger never ran, create it from the token claims."""
-    item = db.get(keys.user_pk(uid), keys.PROFILE)
-    if item:
-        return item
-    c = auth.claims(app.current_event)
-    if not c.get("email"):
-        raise NotFound("Profile not found.")
-    item = profiles.new_profile_item(uid, c.get("email"), c.get("name"))
-    try:
-        db.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
-        logger.info("profile created on first request", extra={"userId": uid})
-    except ClientError as exc:
-        if not db.is_conditional_failure(exc):
-            raise
-        item = db.get(keys.user_pk(uid), keys.PROFILE)
-    return item
+def _ensure_profile(uid: str) -> dict:
+    return profiles.ensure_profile(uid, auth.claims(app.current_event))
+
+
+def _exchange_id_of(entry: dict) -> str:
+    return entry["GSI1SK"].rsplit("#", 1)[-1]
+
+
+def _all_gsi1(uid: str, prefix: str) -> list[dict]:
+    items, start = [], None
+    while True:
+        page, start = db.query_prefix(keys.user_pk(uid), prefix, index="GSI1", start_key=start)
+        items += page
+        if not start:
+            return items
+
+
+def _propagate_display_name(uid: str, name: str) -> int:
+    """Copy my new name to my participant items and organizer copies in non-terminal exchanges (§3.1)."""
+    parts = _all_gsi1(uid, "PART#")
+    organized = _all_gsi1(uid, "ORG#")
+    ex_ids = {_exchange_id_of(e) for e in parts + organized}
+    metas = db.batch_get([(keys.ex_pk(x), keys.META) for x in ex_ids]) if ex_ids else {}
+    live = {x for x in ex_ids if (m := metas.get((keys.ex_pk(x), keys.META))) and m["status"] not in sm.TERMINAL}
+
+    targets = [(p["PK"], p["SK"], "displayName") for p in parts if _exchange_id_of(p) in live]
+    targets += [(keys.ex_pk(_exchange_id_of(o)), keys.META, "organizerName")
+                for o in organized if _exchange_id_of(o) in live]
+    updated = 0
+    for pk, sk, attr in targets:
+        try:
+            db.table().update_item(Key={"PK": pk, "SK": sk}, UpdateExpression="SET #a = :n",
+                                   ConditionExpression="attribute_exists(PK)",
+                                   ExpressionAttributeNames={"#a": attr}, ExpressionAttributeValues={":n": name})
+            updated += 1
+        except ClientError as exc:
+            if not db.is_conditional_failure(exc):
+                raise
+    return updated
 
 
 @app.get("/health")
@@ -91,17 +120,14 @@ def health():
 
 @app.get("/me")
 def get_me():
-    uid = auth.user_id(app.current_event)
-    logger.append_keys(userId=uid)
-    return _profile_view(_load_or_create_profile(uid))
+    return _profile_view(_ensure_profile(_uid()))
 
 
 @app.patch("/me")
 def patch_me():
-    uid = auth.user_id(app.current_event)
-    logger.append_keys(userId=uid)
+    uid = _uid()
     body = api.parse_body(app, PatchMe)
-    _load_or_create_profile(uid)
+    old = _ensure_profile(uid)
 
     changes = body.model_dump(exclude_none=True)
     changes["updatedAt"] = clock.now_iso()
@@ -116,8 +142,59 @@ def patch_me():
         ExpressionAttributeValues=values,
         ReturnValues="ALL_NEW",
     )
-    logger.info("profile updated", extra={"fields": sorted(k for k in changes if k != "updatedAt")})
+    copies = 0
+    if body.displayName is not None and body.displayName != old.get("displayName"):
+        copies = _propagate_display_name(uid, body.displayName)
+    logger.info("profile updated", extra={"fields": sorted(k for k in changes if k != "updatedAt"),
+                                          "nameCopiesUpdated": copies})
     return _profile_view(resp["Attributes"])
+
+
+@app.get("/me/exchanges")
+def my_exchanges():
+    uid = _uid()
+    pk = keys.user_pk(uid)
+    raw_limit = api.query_param(app, "limit") or "20"
+    if not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 50:
+        raise ValidationError("limit must be between 1 and 50.")
+    start = pagination.decode(api.query_param(app, "cursor"), {"GSI1PK": pk})
+    entries, last = db.query_prefix(pk, index="GSI1", limit=int(raw_limit), forward=False, start_key=start)
+
+    ex_ids = list(dict.fromkeys(_exchange_id_of(e) for e in entries))
+    metas = db.batch_get([(keys.ex_pk(x), keys.META) for x in ex_ids]) if ex_ids else {}
+    # For exchanges I organize, find whether I also take part (my PART entry may be on another page).
+    org_ids = [_exchange_id_of(e) for e in entries if e["GSI1SK"].startswith("ORG#")]
+    members = db.batch_get([(keys.ex_pk(x), keys.member_sk(uid)) for x in org_ids]) if org_ids else {}
+    part_keys = [(keys.ex_pk(x), keys.part_sk(m["participantId"]))
+                 for x in org_ids if (m := members.get((keys.ex_pk(x), keys.member_sk(uid))))]
+    org_parts = db.batch_get(part_keys) if part_keys else {}
+    org_part_by_ex = {item["PK"].removeprefix("EX#"): item for item in org_parts.values()}
+
+    out = []
+    for e in entries:
+        ex_id = _exchange_id_of(e)
+        meta = metas.get((keys.ex_pk(ex_id), keys.META))
+        if not meta:
+            continue
+        is_org = meta.get("organizerId") == uid
+        if e["GSI1SK"].startswith("PART#"):
+            if is_org:
+                continue  # shown once, through its ORG# entry
+            part = e
+        else:
+            part = org_part_by_ex.get(ex_id)
+        out.append({
+            "id": ex_id,
+            "name": meta["name"],
+            "status": meta["status"],
+            "phaseLabel": views.PHASE_LABELS.get(meta["status"], meta["status"]),
+            "role": "organizer" if is_org else "participant",
+            "participantId": part["participantId"] if part else None,
+            "participationStatus": part["status"] if part else None,
+            "deadlines": views.deadlines(meta),
+            "counts": {"joined": meta.get("joinedCount", 0), "active": meta.get("activeCount", 0)},
+        })
+    return {"items": out, "nextCursor": pagination.encode(last)}
 
 
 @logger.inject_lambda_context(correlation_id_path=correlation_paths.API_GATEWAY_HTTP)

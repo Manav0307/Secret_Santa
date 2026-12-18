@@ -190,7 +190,7 @@ def condition_check(pk: str, sk: str, condition: str, names: dict | None = None,
 
 
 # ---- transactions -----------------------------------------------------------------
-def transact(items: list[dict], client_token: str | None = None, max_conflict_retries: int = 3) -> None:
+def transact(items: list[dict], client_token: str | None = None, max_conflict_retries: int = 5) -> None:
     """Run TransactWriteItems (max 100 items) and translate failures into domain errors."""
     if not items:
         return

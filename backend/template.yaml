@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend (design: secret_santa_backend_design.md). Phase 1 foundation:
-  KMS key, DynamoDB table, Cognito, HTTP API with JWT auth, shared layer, fn-auth-sync, fn-api-me.
+  Secret Santa backend. Phases 1-2: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs.
 
 Parameters:
   Stage:
@@ -17,6 +17,15 @@ Parameters:
 Conditions:
   IsProd: !Equals [!Ref Stage, prod]
   IsDev: !Equals [!Ref Stage, dev]
+
+Mappings:
+  StageConfig:
+    dev:
+      FastSchedules: "true"           # minute-level phase minimums for testing (never in prod)
+      CompletionDelayHours: "0.05"    # 3 minutes after exchangeAt
+    prod:
+      FastSchedules: "false"
+      CompletionDelayHours: "48"
 
 Globals:
   Function:
@@ -34,8 +43,60 @@ Globals:
         POWERTOOLS_SERVICE_NAME: secret-santa
         POWERTOOLS_LOG_LEVEL: INFO
         POWERTOOLS_METRICS_NAMESPACE: SecretSanta
+        FAST_SCHEDULES: !FindInMap [StageConfig, !Ref Stage, FastSchedules]
+        COMPLETION_DELAY_HOURS: !FindInMap [StageConfig, !Ref Stage, CompletionDelayHours]
+        CURSOR_SECRET_ID: !Sub secretsanta/${Stage}/cursor-key
 
 Resources:
+  # ---------------------------------------------------------------- shared IAM policies
+  ApiTableAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: API functions - item-level access to the table and its indexes; never Scan.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:ConditionCheckItem
+            Resource:
+              - !GetAtt Table.Arn
+              - !Sub "${Table.Arn}/index/*"
+          - Effect: Deny
+            Action: dynamodb:Scan
+            Resource: "*"
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:secretsanta/${Stage}/cursor-key-*"
+
+  AssignmentFencePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Privacy fence (design 7.6) - deny any access to ASSIGN# items (assignments, gift plans).
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/SecretSanta-${Stage}*"
+            Condition:
+              ForAnyValue:StringLike:
+                dynamodb:LeadingKeys: ["ASSIGN#*"]
+
   # ---------------------------------------------------------------- encryption + data
   TableKey:
     Type: AWS::KMS::Key
@@ -207,6 +268,13 @@ Resources:
       DefaultRouteSettings:
         ThrottlingRateLimit: 50
         ThrottlingBurstLimit: 100
+      RouteSettings:   # stricter limits on invite routes (instead of WAF, correction C1)
+        "GET /invites/{code}":
+          ThrottlingRateLimit: 5
+          ThrottlingBurstLimit: 10
+        "POST /invites/{code}/join":
+          ThrottlingRateLimit: 5
+          ThrottlingBurstLimit: 10
       AccessLogSettings:
         DestinationArn: !GetAtt ApiAccessLogs.Arn
         Format: >-
@@ -250,6 +318,7 @@ Resources:
         LogGroup: !Ref AuthSyncLogGroup
         LogFormat: JSON
       Policies:
+        - !Ref AssignmentFencePolicy
         - Statement:
             - Effect: Allow
               Action: dynamodb:PutItem
@@ -268,35 +337,16 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub fn-api-me-${Stage}
-      Description: GET /health, /me profile (design 3.1)
+      Description: GET /health, /me, /me/exchanges (design 3.1)
       CodeUri: functions/api_me/
       Handler: app.handler
       Timeout: 15
       LoggingConfig:
         LogGroup: !Ref ApiMeLogGroup
         LogFormat: JSON
-      Environment:
-        Variables:
-          CURSOR_SECRET_ID: !Sub secretsanta/${Stage}/cursor-key
       Policies:
-        - Statement:
-            - Effect: Allow
-              Action:
-                - dynamodb:GetItem
-                - dynamodb:BatchGetItem
-                - dynamodb:Query
-                - dynamodb:PutItem
-                - dynamodb:UpdateItem
-                - dynamodb:ConditionCheckItem
-              Resource:
-                - !GetAtt Table.Arn
-                - !Sub "${Table.Arn}/index/*"
-            - Effect: Allow
-              Action: secretsmanager:GetSecretValue
-              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:secretsanta/${Stage}/cursor-key-*"
-            - Effect: Deny
-              Action: dynamodb:Scan
-              Resource: "*"
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
       Events:
         Health:
           Type: HttpApi
@@ -312,6 +362,143 @@ Resources:
         PatchMe:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: /me }
+        MyExchanges:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /me/exchanges }
+
+  ApiExchangesLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-exchanges-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiExchangesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-exchanges-${Stage}
+      Description: Exchanges, participants, invites, audit (design 3.2)
+      CodeUri: functions/api_exchanges/
+      Handler: app.handler
+      LoggingConfig:
+        LogGroup: !Ref ApiExchangesLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        Create:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /exchanges }
+        Get:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}" }
+        Patch:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: "/exchanges/{id}" }
+        Cancel:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/cancel" }
+        Participants:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/participants" }
+        RemoveParticipant:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/exchanges/{id}/participants/{pid}" }
+        RotateInvite:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/invite/rotate" }
+        Audit:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/audit" }
+
+  ApiMembershipLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-membership-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiMembershipFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-membership-${Stage}
+      Description: Invite preview, join/rejoin, confirm, withdraw (design 3.3)
+      CodeUri: functions/api_membership/
+      Handler: app.handler
+      LoggingConfig:
+        LogGroup: !Ref ApiMembershipLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        PreviewInvite:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/invites/{code}" }
+        Join:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/invites/{code}/join" }
+        Confirm:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/confirm" }
+        Withdraw:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/withdraw" }
+
+  ApiWishlistLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-wishlist-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiWishlistFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-wishlist-${Stage}
+      Description: My wishlist (design 3.4); assignment and gift plan arrive in Phase 4
+      CodeUri: functions/api_wishlist/
+      Handler: app.handler
+      LoggingConfig:
+        LogGroup: !Ref ApiWishlistLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy   # no ASSIGN# fence: this function will read my own assignment
+      Events:
+        GetWishlist:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/wishlist" }
+        PutWishlist:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/exchanges/{id}/wishlist" }
+
+  ApiRestrictionsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-restrictions-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiRestrictionsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-restrictions-${Stage}
+      Description: My restrictions (design 3.5)
+      CodeUri: functions/api_restrictions/
+      Handler: app.handler
+      LoggingConfig:
+        LogGroup: !Ref ApiRestrictionsLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        List:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/restrictions" }
+        Create:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/restrictions" }
+        Delete:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/exchanges/{id}/restrictions/{rid}" }
 
   # ---------------------------------------------------------------- ops alerts
   OpsAlertsTopic:

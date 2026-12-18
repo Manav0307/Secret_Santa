@@ -1,6 +1,9 @@
 """User profile items (`USER#<sub> / PROFILE`, design §7.2)."""
 
-from santa import clock, keys
+from botocore.exceptions import ClientError
+
+from santa import clock, db, keys
+from santa.errors import NotFound
 
 MAX_DISPLAY_NAME = 50
 
@@ -30,3 +33,20 @@ def new_profile_item(user_id: str, email: str | None, name: str | None = None) -
         "createdAt": now,
         "updatedAt": now,
     }
+
+
+def ensure_profile(user_id: str, claims: dict) -> dict:
+    """Read my profile; if the sign-up trigger never ran, create it from the token claims."""
+    item = db.get(keys.user_pk(user_id), keys.PROFILE)
+    if item:
+        return item
+    if not claims.get("email"):
+        raise NotFound("Profile not found.")
+    item = new_profile_item(user_id, claims.get("email"), claims.get("name"))
+    try:
+        db.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
+    except ClientError as exc:
+        if not db.is_conditional_failure(exc):
+            raise
+        item = db.get(keys.user_pk(user_id), keys.PROFILE)
+    return item

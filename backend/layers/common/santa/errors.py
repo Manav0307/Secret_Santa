@@ -74,6 +74,10 @@ class UserLimitReached(SantaError):
     status, code, default_message = 409, "USER_LIMIT_REACHED", "You've reached the limit for active exchanges."
 
 
+class ExchangeFull(SantaError):
+    status, code, default_message = 409, "EXCHANGE_FULL", "This exchange has reached its participant limit."
+
+
 class InviteExpired(SantaError):
     status, code, default_message = 410, "INVITE_EXPIRED", "This invite link is no longer valid."
 

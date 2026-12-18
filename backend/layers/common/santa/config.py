@@ -14,6 +14,10 @@ DYNAMODB_ENDPOINT = os.environ.get("DYNAMODB_ENDPOINT") or None
 MAX_ORGANIZED_ACTIVE = 10
 MAX_PARTICIPATING_ACTIVE = 25
 
+# dev only: minute-level minimum phase durations so a full exchange can be tested in under an
+# hour (correction C7). Never "true" in prod.
+FAST_SCHEDULES = os.environ.get("FAST_SCHEDULES", "false").lower() == "true"
+
 # Days after a terminal state before an exchange is purged (design §5.4)
 PURGE_AFTER_DAYS = int(os.environ.get("PURGE_AFTER_DAYS", "90"))
 
