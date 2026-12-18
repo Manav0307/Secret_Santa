@@ -30,4 +30,8 @@ def sqs():
 
 
 def lambda_():
-    return client("lambda")
+    """Long read timeout: a solver retry may run for 50 s. No automatic retries (that would re-solve)."""
+    if "lambda" not in _clients:
+        _clients["lambda"] = boto3.client("lambda", config=Config(read_timeout=90, connect_timeout=5,
+                                                                  retries={"total_max_attempts": 1}))
+    return _clients["lambda"]

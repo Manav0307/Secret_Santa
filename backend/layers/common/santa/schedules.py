@@ -29,13 +29,30 @@ KIND_TO_TYPE = {
 SEND_NOW_WITHIN = timedelta(seconds=5)
 
 
+SOLVER_RETRY = "solver-retry"  # Phase 5: one-off, after a solver timeout
+
+
+def round_expire_kind(cycle: int, rnd: int) -> str:
+    return f"round-{int(cycle):04d}-{int(rnd):04d}-expire"
+
+
+def kind_type(kind: str) -> str:
+    if kind in KIND_TO_TYPE:
+        return KIND_TO_TYPE[kind]
+    if kind == SOLVER_RETRY:
+        return "SOLVER_RETRY"
+    if kind.startswith("round-") and kind.endswith("-expire"):
+        return "ROUND_EXPIRED"
+    raise ValueError(f"unknown schedule kind {kind}")
+
+
 def name(exchange_id: str, kind: str) -> str:
     return f"ex-{exchange_id}-{kind}"
 
 
 def deadline_message(exchange_id: str, kind: str, at_iso: str) -> str:
     """Canonical JSON, identical for the schedule and the sweep (content-based dedup)."""
-    return json.dumps({"type": KIND_TO_TYPE[kind], "exchangeId": exchange_id, "kind": kind, "deadline": at_iso},
+    return json.dumps({"type": kind_type(kind), "exchangeId": exchange_id, "kind": kind, "deadline": at_iso},
                       sort_keys=True, separators=(",", ":"))
 
 

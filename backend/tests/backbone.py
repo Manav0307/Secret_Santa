@@ -32,12 +32,17 @@ class LocalSolver:
     def __init__(self):
         self.calls = 0
         self.fail = False
+        self.relax_status = None  # e.g. "UNKNOWN" to simulate a CP-SAT timeout
 
     def invoke(self, FunctionName, InvocationType, Payload):  # noqa: N803 (boto3 signature)
         self.calls += 1
         if self.fail:
             raise RuntimeError("solver unavailable (test)")
-        out = SOLVER.handler(json.loads(Payload), None)
+        event = json.loads(Payload)
+        if event.get("mode") == "relax" and self.relax_status:
+            out = {"status": self.relax_status, "solveMs": 1}
+        else:
+            out = SOLVER.handler(event, None)
         return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(out).encode())}
 
 

@@ -1,10 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend. Phases 1-4: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  Secret Santa backend. Phases 1-5: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
   shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs,
   event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep),
-  solver container and draw lifecycle.
+  solver container, draw lifecycle and infeasibility resolution (consent rounds).
 
 Parameters:
   Stage:
@@ -545,6 +545,41 @@ Resources:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/complete" }
 
+  ApiResolutionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-resolution-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiResolutionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-resolution-${Stage}
+      Description: Consent rounds - organizer aggregates, my proposals, respond (design 3.7). No names to organizer.
+      CodeUri: functions/api_resolution/
+      Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
+      LoggingConfig:
+        LogGroup: !Ref ApiResolutionLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        Summary:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/resolution" }
+        MyProposals:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/resolution/my-proposals" }
+        Respond:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: "/exchanges/{id}/resolution/proposals/{pid}/respond"
+
   ApiRestrictionsLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -599,7 +634,7 @@ Resources:
     Metadata:
       Dockerfile: Dockerfile
       DockerContext: ./solver
-      DockerTag: python3.13-v1
+      DockerTag: python3.13-v2
 
   # ---------------------------------------------------------------- event backbone (Phase 3)
   EngineDLQ:

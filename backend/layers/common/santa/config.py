@@ -28,6 +28,15 @@ MAX_PARTICIPATING_ACTIVE = 25
 # hour (correction C7). Never "true" in prod.
 FAST_SCHEDULES = os.environ.get("FAST_SCHEDULES", "false").lower() == "true"
 
+# Infeasibility resolution (Phase 5, correction C6, values confirmed by Manav):
+# a consent round closes at min(now + consentWindowHours, planningDeadline - buffer), and no round
+# starts if it would last less than the minimum. prod: 6 h / 1 h; dev: 1 min / 1 min.
+RESOLUTION_BUFFER_HOURS = 1 / 60 if FAST_SCHEDULES else 6.0
+MIN_ROUND_HOURS = 1 / 60 if FAST_SCHEDULES else 1.0
+SOLVER_TIME_LIMIT_S = 20        # first attempt
+SOLVER_RETRY_TIME_LIMIT_S = 50  # after a timeout (fn-solver has 60 s)
+SOLVER_RETRY_DELAY_MINUTES = 2
+
 # Days after a terminal state before an exchange is purged (design §5.4)
 PURGE_AFTER_DAYS = int(os.environ.get("PURGE_AFTER_DAYS", "90"))
 

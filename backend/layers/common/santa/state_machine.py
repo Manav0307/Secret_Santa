@@ -59,7 +59,10 @@ def next_deadline(exchange: dict, status: str) -> str | None:
         if auto and not exchange.get("drawRequestedAt"):
             return min(auto, exchange["planningDeadline"])
         return exchange["planningDeadline"]
-    if status in (DRAW_READY, RESOLUTION_PENDING):
+    if status == RESOLUTION_PENDING:
+        expires = exchange.get("activeRoundExpiresAt") if exchange.get("activeRound") else None
+        return min(expires, exchange["planningDeadline"]) if expires else exchange["planningDeadline"]
+    if status == DRAW_READY:
         return exchange["planningDeadline"]
     if status == FINALIZED:
         return complete_at(exchange)

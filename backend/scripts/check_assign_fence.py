@@ -22,6 +22,7 @@ EXPECTED = {
     "api-membership": {"dynamodb:GetItem": False},
     "api-restrictions": {"dynamodb:GetItem": False},
     "api-draw": {"dynamodb:GetItem": False, "dynamodb:PutItem": False},
+    "api-resolution": {"dynamodb:GetItem": False, "dynamodb:Query": False},
     "auth-sync": {"dynamodb:PutItem": False},          # its only table permission
     "stream-router": {"dynamodb:GetItem": False},
     "scheduler": {"dynamodb:GetItem": False, "dynamodb:PutItem": False, "dynamodb:DeleteItem": True},

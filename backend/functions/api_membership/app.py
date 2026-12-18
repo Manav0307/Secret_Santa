@@ -300,6 +300,19 @@ def _withdraw_during_planning(exchange_id: str, uid: str, pid: str, meta: dict, 
         db.put(events.engine_event(exchange_id, "PARTICIPANT_WITHDREW", {"participantId": pid},
                                    correlation_id=_correlation_id(), dedup_id=f"{exchange_id}-withdrew-{pid}")),
     ])
+    # An open consent round no longer applies to the new participant set (design §3.3 step 4); the
+    # engine starts a new cycle. Best effort: if the engine closed the round meanwhile, nothing to do.
+    c, r = int(meta.get("activeCycle") or 0), int(meta.get("activeRound") or 0)
+    if c and r:
+        try:
+            db.table().update_item(Key={"PK": pk, "SK": keys.round_sk(c, r)},
+                                   UpdateExpression="SET #s = :sup, closedAt = :now",
+                                   ConditionExpression="#s = :open", ExpressionAttributeNames={"#s": "status"},
+                                   ExpressionAttributeValues={":sup": "superseded", ":open": "awaiting_consent",
+                                                              ":now": now_iso})
+        except Exception as exc:
+            if not db.is_conditional_failure(exc):
+                raise
     logger.info("participant withdrew during planning", extra={"exchangeId": exchange_id})
     return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn",
             "message": "You've withdrawn. The draw is being updated for everyone else."}

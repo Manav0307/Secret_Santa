@@ -18,7 +18,7 @@ from datetime import timedelta
 
 from aws_lambda_powertools import Tracer
 
-from santa import audit, aws, clock, config, db, draws, events, keys, metrics, schedules
+from santa import audit, aws, clock, config, db, draws, events, keys, metrics, resolution, schedules
 from santa import state_machine as sm
 from santa.errors import AlreadyExists, DrawInvalid, InvalidPhase, VersionConflict
 from santa.log import get_logger
@@ -33,9 +33,8 @@ MAX_COMMIT_ATTEMPTS = 3
 
 # Implemented in later phases: acknowledged (never retried into the DLQ) until then.
 NOT_YET_IMPLEMENTED = {
-    "ROUND_RESPONSE", "ROUND_EXPIRED", "SOLVER_RETRY",  # Phase 5
-    "NOTIFY_ALL", "REMINDER",                           # Phase 6
-    "ACCOUNT_DELETION",                                 # Phase 7
+    "NOTIFY_ALL", "REMINDER",  # Phase 6
+    "ACCOUNT_DELETION",        # Phase 7
 }
 
 
@@ -62,10 +61,30 @@ def _try(items: list[dict]) -> bool:
         return False
 
 
-def _dismiss(meta: dict, reason: str, msg: dict) -> bool:
-    ok = _try(sm.transition(meta, sm.DISMISSED, reason=reason, correlation_id=msg.get("correlationId")))
+def _dismiss(meta: dict, reason: str, msg: dict, extra_set: dict | None = None) -> bool:
+    ok = _try(sm.transition(meta, sm.DISMISSED, reason=reason, correlation_id=msg.get("correlationId"),
+                            extra_set=extra_set))
+    if ok:
+        metrics.count("ExchangesDismissed")
     logger.info("exchange dismissed", extra={"reason": reason, "applied": ok})
     return ok
+
+
+def _meta_update(meta: dict, sets: dict) -> dict:
+    """A conditional META update (version must match) that keeps the GSI2 sweep keys in step."""
+    sets = {**sets, "updatedAt": clock.now_iso()}
+    if not sm.is_terminal(meta["status"]):
+        sets.update(sm.sweep_keys({**meta, **sets}, meta["status"]))
+    names = {"#v": "version", **{f"#a{i}": k for i, k in enumerate(sets)}}
+    values = {":ver": int(meta["version"]), ":one": 1, **{f":a{i}": v for i, v in enumerate(sets.values())}}
+    return db.update(keys.ex_pk(meta["exchangeId"]), keys.META,
+                     "SET " + ", ".join(f"#a{i} = :a{i}" for i in range(len(sets))) + " ADD #v :one",
+                     condition="#v = :ver", names=names, values=values, on_fail=VersionConflict())
+
+
+def _notify_users(exchange_id: str, user_ids, kind: str, title: str, body: str) -> None:
+    db.batch_write(puts=[events.notification(u, kind, title, body, exchange_id=exchange_id,
+                                             data={"exchangeId": exchange_id}) for u in user_ids])
 
 
 # ---------------------------------------------------------------- SCHEDULE_SYNC (§5.4)
@@ -137,7 +156,8 @@ def solve(payload: dict) -> dict:
     resp = aws.lambda_().invoke(FunctionName=config.SOLVER_FUNCTION_NAME, InvocationType="RequestResponse",
                                 Payload=json.dumps(payload).encode())
     body = json.loads(resp["Payload"].read() or b"{}")
-    if resp.get("FunctionError") or body.get("status") not in ("OPTIMAL", "INFEASIBLE"):
+    ok = ("OPTIMAL", "INFEASIBLE", "UNKNOWN") if payload.get("mode") == "relax" else ("OPTIMAL", "INFEASIBLE")
+    if resp.get("FunctionError") or body.get("status") not in ok:
         raise RuntimeError(f"solver failed: {resp.get('FunctionError') or body.get('error') or body.get('status')}")
     return body
 
@@ -148,20 +168,6 @@ def _previous_mapping(exchange_id: str, draw: dict | None) -> dict[str, str]:
     v = int(draw["drawVersion"])
     found = db.batch_get([(keys.assign_pk(exchange_id, pid), keys.draw_sk(v)) for pid in draw["participantIds"]])
     return {item["PK"].rsplit("#", 1)[1]: item["recipientPid"] for item in found.values()}
-
-
-def _record_infeasible(meta: dict, pids: list[str], msg: dict) -> None:
-    """Correction C9: no resolution yet (Phase 5). Record the outcome and stay in the current phase."""
-    exchange_id, now = meta["exchangeId"], clock.now_iso()
-    _try([
-        db.update(keys.ex_pk(exchange_id), keys.META,
-                  "SET lastDrawOutcome = :o, lastDrawAttemptAt = :now ADD #v :one",
-                  condition="#v = :ver", names={"#v": "version"},
-                  values={":o": "INFEASIBLE", ":now": now, ":one": 1, ":ver": int(meta["version"])}),
-        db.put(audit.audit_item(exchange_id, "DRAW_INFEASIBLE", None, {"participantCount": len(pids)})),
-    ])
-    metrics.count("DrawsInfeasible")
-    logger.warning("draw infeasible: recorded (resolution arrives in Phase 5)", extra={"participants": len(pids)})
 
 
 def _notify_givers(exchange_id: str, parts_by_pid: dict, givers: list[str], redraw: bool) -> None:
@@ -186,8 +192,8 @@ def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
         if len(pids) < draws.MIN_PARTICIPANTS:
             _dismiss(meta, "NOT_ENOUGH_PARTICIPANTS", msg)
             return "DISMISSED"
-        if meta["status"] == sm.RESOLUTION_PENDING:
-            logger.info("resolution pending: redraw waits for Phase 5 resolution")
+        if meta["status"] == sm.RESOLUTION_PENDING and _round_is_open(meta):
+            logger.info("a consent round is open: the draw waits for it")
             return "SKIPPED"
         edges = draws.forbidden_edges(exchange_id, set(pids))
         p_hash, c_hash = draws.participant_set_hash(pids), draws.constraints_hash(edges)
@@ -201,8 +207,10 @@ def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
                         "forbiddenEdges": [list(e) for e in edges], "previous": previous})
         metrics.millis("SolverDurationMs", result.get("solveMs", 0))
         if result["status"] == "INFEASIBLE":
-            _record_infeasible(meta, pids, msg)
-            return "INFEASIBLE"
+            metrics.count("DrawsInfeasible")
+            logger.info("no valid draw with the current restrictions: starting resolution",
+                        extra={"participants": len(pids)})
+            return start_resolution_round(meta, msg, time_limit=config.SOLVER_TIME_LIMIT_S, from_draw=True)
         assignment: dict[str, str] = result["assignment"]
         if set(assignment) != set(pids) or sorted(assignment.values()) != pids or any(
                 g == r or (g, r) in set(edges) for g, r in assignment.items()):
@@ -224,7 +232,8 @@ def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
         items = sm.transition(meta, sm.DRAW_READY, reason="REDRAW" if cur else "DRAW_CREATED",
                               correlation_id=msg.get("correlationId"),
                               extra_set={"currentDrawVersion": nxt, "nextDrawVersion": nxt + 1, "drawStale": False,
-                                         "lastDrawOutcome": "OK", "lastDrawAttemptAt": now})
+                                         "lastDrawOutcome": "OK", "lastDrawAttemptAt": now,
+                                         "activeRound": 0, "activeRoundExpiresAt": None})
         items.append(db.update(pk, keys.draw_sk(nxt), "SET #s = :prov", condition="#s = :staging",
                                names={"#s": "status"}, values={":prov": "provisional", ":staging": "staging"}))
         if cur:
@@ -240,12 +249,262 @@ def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
                 return "SKIPPED"
             meta = fresh
             continue
+        if meta["status"] == sm.RESOLUTION_PENDING or int(meta.get("activeCycle") or 0):
+            _end_cycle(meta, "superseded")  # a valid draw exists: the resolution cycle is over
         _notify_givers(exchange_id, parts_by_pid, changed if cur else pids, redraw=bool(cur))
         metrics.count("Redraws" if cur else "DrawsCreated")
         logger.info("draw committed", extra={"drawVersion": nxt, "participants": len(pids),
                                              "changed": len(changed), "mode": mode})
         return "OK"
     raise RuntimeError("draw commit kept conflicting; the message will be retried")
+
+
+# ---------------------------------------------------------------- resolution (§5.1, §6.2, §6.3)
+def _round_is_open(meta: dict) -> bool:
+    c, r = int(meta.get("activeCycle") or 0), int(meta.get("activeRound") or 0)
+    if not (c and r):
+        return False
+    rnd = resolution.round_item(meta["exchangeId"], c, r)
+    return bool(rnd) and rnd["status"] == resolution.OPEN
+
+
+def _supersede_open_round(meta: dict) -> None:
+    """Mark the cycle's last round and its pending proposals superseded (idempotent, outside transactions)."""
+    exchange_id, pk = meta["exchangeId"], keys.ex_pk(meta["exchangeId"])
+    c, r = int(meta.get("activeCycle") or 0), int(meta.get("lastRound") or meta.get("activeRound") or 0)
+    if not (c and r):
+        return
+    _try([db.update(pk, keys.round_sk(c, r), "SET #s = :sup, closedAt = :now", condition="#s = :open",
+                    names={"#s": "status"},
+                    values={":sup": "superseded", ":open": resolution.OPEN, ":now": clock.now_iso()})])
+    for prop in resolution.proposals(exchange_id, c, r):
+        if prop["status"] == "pending":
+            _try([db.update(pk, prop["SK"], "SET #s = :sup", condition="#s = :pending", names={"#s": "status"},
+                            values={":sup": "superseded", ":pending": "pending"})])
+    schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+
+
+def _end_cycle(meta: dict, status: str) -> None:
+    """End the active cycle (superseded / dismissed) unless it already ended."""
+    c = int(meta.get("activeCycle") or 0)
+    if not c:
+        return
+    _supersede_open_round(meta)
+    _try([db.update(keys.ex_pk(meta["exchangeId"]), keys.cycle_sk(c), "SET #s = :st, endedAt = :now",
+                    condition="#s = :active", names={"#s": "status"},
+                    values={":st": status, ":active": "active", ":now": clock.now_iso()})])
+
+
+def _ensure_cycle(meta: dict, pids: list[str]) -> tuple[dict, int]:
+    """start_new_cycle_if_needed: one cycle per active-participant set (design §0 item 8)."""
+    exchange_id, h = meta["exchangeId"], draws.participant_set_hash(pids)
+    c = int(meta.get("activeCycle") or 0)
+    cycle = resolution.cycle_item(exchange_id, c)
+    if cycle and cycle["status"] == "active" and cycle["participantSetHash"] == h:
+        return meta, c
+    if cycle and cycle["status"] == "active":
+        _end_cycle(meta, "superseded")  # the participant set changed: locks and consents no longer apply
+    new = c + 1
+    now = clock.now_iso()
+    items = [
+        db.put({"PK": keys.ex_pk(exchange_id), "SK": keys.cycle_sk(new), "type": "CYCLE", "cycle": new,
+                "participantSetHash": h, "participantCount": len(pids), "status": "active", "rejectedRounds": 0,
+                "roundCount": 0, "startedAt": now}),
+        _meta_update(meta, {"activeCycle": new, "activeRound": 0, "lastRound": 0, "activeRoundExpiresAt": None}),
+    ]
+    db.transact(items)
+    logger.info("resolution cycle started", extra={"cycle": new, "participants": len(pids)})
+    return _meta(exchange_id), new
+
+
+def _organizer_notice(meta: dict, kind: str, title: str, body: str) -> None:
+    _notify_users(meta["exchangeId"], [meta["organizerId"]], kind, title, body)
+
+
+def start_resolution_round(meta: dict, msg: dict, *, time_limit: int, retry: bool = False,
+                           from_draw: bool = False) -> str:
+    """Find the smallest relaxation and ask the affected owners (design §5.1 start_resolution_round)."""
+    exchange_id = meta["exchangeId"]
+    pk = keys.ex_pk(exchange_id)
+    parts = draws.active_participants(exchange_id)
+    pids = sorted(p["participantId"] for p in parts)
+    if len(pids) < draws.MIN_PARTICIPANTS:
+        _dismiss(meta, "NOT_ENOUGH_PARTICIPANTS", msg)
+        return "DISMISSED"
+    meta, c = _ensure_cycle(meta, pids)
+    restrictions = resolution.active_restrictions(exchange_id, set(pids))
+    locked, consented = resolution.locks(exchange_id, c), resolution.consents(exchange_id, c)
+    result = solve({"mode": "relax", "participants": pids, "restrictions": restrictions, "locked": sorted(locked),
+                    "timeLimitSeconds": time_limit})
+    metrics.millis("SolverDurationMs", result.get("solveMs", 0))
+    rnd = int(meta.get("lastRound") or 0) + 1
+    now = clock.now_iso()
+
+    if result["status"] == "INFEASIBLE":  # proven: even relaxing every unlocked restriction can't help
+        _end_cycle(meta, "dismissed")
+        _dismiss(_meta(exchange_id), "PROVEN_INFEASIBLE", msg, extra_set={"lastSolverResult": "INFEASIBLE"})
+        return "DISMISSED"
+
+    if result["status"] == "UNKNOWN":  # time limit hit: never treated as infeasible
+        metrics.count("SolverUnknown")
+        db.transact([
+            db.put({"PK": pk, "SK": keys.round_sk(c, rnd), "type": "ROUND", "cycle": c, "round": rnd,
+                    "status": "undetermined", "solverStatus": "UNKNOWN", "solverMs": result.get("solveMs", 0),
+                    "retry": retry, "createdAt": now, "closedAt": now}),
+            _meta_update(meta, {"lastRound": rnd, "lastSolverResult": "UNKNOWN"}),
+            db.put(audit.audit_item(exchange_id, "RESOLUTION_UNDETERMINED", None, {"cycle": c, "round": rnd,
+                                                                                   "retry": retry})),
+        ])
+        if not retry:
+            at = clock.iso(clock.now() + timedelta(minutes=config.SOLVER_RETRY_DELAY_MINUTES))
+            schedules.upsert(exchange_id, schedules.SOLVER_RETRY, at)
+            logger.warning("solver timed out: retry scheduled", extra={"at": at})
+        else:
+            _organizer_notice(meta, "draw_undetermined", "The draw needs more time",
+                              "We couldn't yet work out whether a valid draw is possible. The planning deadline "
+                              "still applies.")
+            logger.warning("solver timed out twice: organizer told; the planning deadline still applies")
+        return "UNKNOWN"
+
+    solutions = result.get("solutions") or []
+    if not solutions or solutions[0]["changes"] == 0:
+        if from_draw:
+            raise RuntimeError("solvers disagree: matching infeasible but no relaxation needed")
+        return run_draw(meta, msg, mode="min_change")  # e.g. a withdrawal made the draw possible again
+
+    candidates = resolution.tie_break(exchange_id, c, rnd, solutions)
+    chosen = candidates[0]
+    expires = resolution.round_expires_at(meta)
+    if expires is None:
+        db.transact([_meta_update(meta, {"lastSolverResult": "OPTIMAL"}),
+                     db.put(audit.audit_item(exchange_id, "RESOLUTION_OUT_OF_TIME", None, {"cycle": c}))])
+        _organizer_notice(meta, "resolution_out_of_time", "The draw can't be completed in time",
+                          "There isn't enough time before the planning deadline to ask for the changes a valid "
+                          "draw needs. The exchange will be dismissed at the deadline.")
+        logger.warning("not enough time for a consent round before the planning deadline")
+        return "OUT_OF_TIME"
+
+    by_rkey = {r["rkey"]: r for r in restrictions}
+    props, pending_owners = [], set()
+    for rk in chosen["rkeys"]:
+        r = by_rkey[rk]
+        auto = rk in consented
+        prop = {"PK": pk, "SK": keys.prop_sk(c, rnd, rk), "type": "PROPOSAL", "cycle": c, "round": rnd,
+                "ownerPid": r["owner"], "giverPid": r["giver"], "recipientPid": r["recipient"],
+                "status": "accepted" if auto else "pending", "autoAccepted": auto, "proposedAt": now,
+                "expiresAt": expires}
+        if auto:
+            prop["respondedAt"] = now
+        else:
+            pending_owners.add(r["owner"])
+        props.append(db.put(prop))
+    round_item = {"PK": pk, "SK": keys.round_sk(c, rnd), "type": "ROUND", "cycle": c, "round": rnd,
+                  "status": resolution.OPEN, "solverStatus": "OPTIMAL", "solverMs": result.get("solveMs", 0),
+                  "minimumChanges": chosen["changeCount"], "affectedParticipantCount": chosen["affectedCount"],
+                  "optimalSolutionCount": len(candidates), "candidates": candidates, "proposalCount": len(props),
+                  "expiresAt": expires, "createdAt": now}
+    items = sm.transition(meta, sm.RESOLUTION_PENDING, reason="CONSENT_ROUND_STARTED",
+                          correlation_id=msg.get("correlationId"),
+                          extra_set={"activeCycle": c, "activeRound": rnd, "lastRound": rnd,
+                                     "activeRoundExpiresAt": expires, "lastSolverResult": "OPTIMAL",
+                                     "lastDrawOutcome": "NEEDS_CONSENT"})
+    items += [db.put(round_item), *props,
+              db.update(pk, keys.cycle_sk(c), "ADD roundCount :one", values={":one": 1}),
+              db.put(audit.audit_item(exchange_id, "CONSENT_ROUND_STARTED", None,
+                                      {"cycle": c, "round": rnd, "proposalCount": len(props)}))]
+    db.transact(items)
+    schedules.upsert(exchange_id, schedules.round_expire_kind(c, rnd), expires)
+    owners_users = {p["participantId"]: p["userId"] for p in parts}
+    _notify_users(exchange_id, [owners_users[o] for o in sorted(pending_owners)], "consent_requested",
+                  "Your answer is needed for the draw", resolution.NEUTRAL_MESSAGE)
+    metrics.count("ResolutionRounds")
+    logger.info("consent round started", extra={"cycle": c, "round": rnd, "proposals": len(props),
+                                                 "optimalSolutions": len(candidates)})
+    if not pending_owners:  # every change was already agreed in this cycle
+        evaluate_round(_meta(exchange_id), msg)
+    return "ROUND_STARTED"
+
+
+def evaluate_round(meta: dict, msg: dict) -> str:
+    """Design §5.1 evaluate_round. A partial approval never changes any restriction (bundle rule)."""
+    exchange_id, pk = meta["exchangeId"], keys.ex_pk(meta["exchangeId"])
+    c, r = int(meta.get("activeCycle") or 0), int(meta.get("activeRound") or 0)
+    if meta["status"] != sm.RESOLUTION_PENDING or not (c and r):
+        return "SKIPPED"
+    rnd = resolution.round_item(exchange_id, c, r)
+    if not rnd or rnd["status"] != resolution.OPEN:
+        return "SKIPPED"
+    expired = (msg.get("type") == "ROUND_EXPIRED" and msg.get("kind") == schedules.round_expire_kind(c, r)
+               and rnd["expiresAt"] <= clock.now_iso())
+    props = resolution.proposals(exchange_id, c, r)
+    pending = [p for p in props if p["status"] == "pending"]
+    declined = [p for p in props if p["status"] == "rejected"]
+    accepted = [p for p in props if p["status"] == "accepted"]
+    now = clock.now_iso()
+
+    def rk(p: dict) -> str:
+        return keys.rkey(p["ownerPid"], p["giverPid"], p["recipientPid"])
+
+    if declined or (expired and pending):
+        outcome = "rejected" if declined else "expired"
+        items = [db.update(pk, keys.round_sk(c, r), "SET #s = :out, closedAt = :now", condition="#s = :open",
+                           names={"#s": "status"}, values={":out": outcome, ":open": resolution.OPEN, ":now": now}),
+                 _meta_update(meta, {"activeRound": 0, "activeRoundExpiresAt": None}),
+                 db.update(pk, keys.cycle_sk(c), "ADD rejectedRounds :one", values={":one": 1}),
+                 db.put(audit.audit_item(exchange_id, "CONSENT_ROUND_CLOSED", None,
+                                         {"cycle": c, "round": r, "outcome": outcome, "accepted": len(accepted),
+                                          "declined": len(declined), "expired": len(pending) if expired else 0}))]
+        for p in declined:
+            items.append(db.put({"PK": pk, "SK": keys.lock_sk(c, rk(p)), "type": "LOCK", "roundNumber": r,
+                                 "reason": "declined", "lockedAt": now}))
+        if expired:
+            for p in pending:  # no answer counts as a decline (design §0 item 9)
+                items.append(db.update(pk, p["SK"], "SET #s = :exp", condition="#s = :pending",
+                                       names={"#s": "status"}, values={":exp": "expired", ":pending": "pending"}))
+                items.append(db.put({"PK": pk, "SK": keys.lock_sk(c, rk(p)), "type": "LOCK", "roundNumber": r,
+                                     "reason": "expired", "lockedAt": now}))
+        for p in accepted:  # retained consent: auto-accepted if proposed again in this cycle
+            items.append(db.put({"PK": pk, "SK": keys.consent_sk(c, rk(p)), "type": "CONSENT",
+                                 "proposalSk": p["SK"], "acceptedAt": p.get("respondedAt", now)}))
+        if not _try(items):
+            return "SKIPPED"
+        schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+        logger.info("consent round closed", extra={"cycle": c, "round": r, "outcome": outcome})
+        return start_resolution_round(_meta(exchange_id), msg, time_limit=config.SOLVER_TIME_LIMIT_S)
+
+    if pending:
+        return "WAITING"
+
+    # everyone in the bundle agreed: relax exactly these restrictions, then draw at random
+    items = [db.update(pk, keys.round_sk(c, r), "SET #s = :ok, closedAt = :now", condition="#s = :open",
+                       names={"#s": "status"}, values={":ok": "approved", ":open": resolution.OPEN, ":now": now}),
+             db.update(pk, keys.cycle_sk(c), "SET #s = :res, endedAt = :now", names={"#s": "status"},
+                       values={":res": "resolved", ":now": now}),
+             _meta_update(meta, {"activeRound": 0, "activeRoundExpiresAt": None}),
+             db.put(audit.audit_item(exchange_id, "CONSENT_ROUND_APPROVED", None,
+                                     {"cycle": c, "round": r, "relaxedCount": len(accepted)}))]
+    for p in accepted:
+        items.append(db.update(pk, keys.restr_sk(p["ownerPid"], p["giverPid"], p["recipientPid"]),
+                               "SET #s = :relaxed, relaxedInRound = :r, relaxedAt = :now",
+                               condition="#s = :active", names={"#s": "status"},
+                               values={":relaxed": "relaxed", ":active": "active", ":r": f"{c}-{r}", ":now": now}))
+    if not _try(items):
+        return "SKIPPED"
+    schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+    logger.info("consent round approved: drawing", extra={"cycle": c, "round": r, "relaxed": len(accepted)})
+    return run_draw(_meta(exchange_id), msg, mode="initial")  # random among valid matchings of the relaxed graph
+
+
+def on_round_message(meta: dict, msg: dict) -> None:
+    evaluate_round(meta, msg)
+
+
+def on_solver_retry(meta: dict, msg: dict) -> None:
+    if meta["status"] not in PLANNING_STATUSES or _round_is_open(meta):
+        return
+    if meta["status"] == sm.DRAW_READY and not meta.get("drawStale"):
+        return  # a valid draw appeared meanwhile
+    start_resolution_round(meta, msg, time_limit=config.SOLVER_RETRY_TIME_LIMIT_S, retry=True)
 
 
 # ---------------------------------------------------------------- PARTICIPANT_WITHDREW (§3.3)
@@ -333,6 +592,7 @@ def on_terminated(meta: dict, msg: dict) -> None:
     if not sm.is_terminal(meta["status"]):
         logger.warning("EXCHANGE_TERMINATED for a non-terminal exchange; ignored", extra={"status": meta["status"]})
         return
+    _end_cycle(meta, "dismissed" if meta["status"] == sm.DISMISSED else "superseded")  # open round too
     deleted = schedules.delete_all(exchange_id)
     voided = _void_draw(meta)
 
@@ -367,6 +627,9 @@ HANDLERS = {
     "PARTICIPANT_WITHDREW": on_participant_withdrew,
     "PLANNING_DEADLINE": on_planning_deadline,
     "COMPLETE_DEADLINE": on_complete_deadline,
+    "ROUND_RESPONSE": on_round_message,
+    "ROUND_EXPIRED": on_round_message,
+    "SOLVER_RETRY": on_solver_retry,
 }
 
 

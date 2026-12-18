@@ -10,7 +10,7 @@ from santa import state_machine as sm
 from santa.errors import VersionConflict
 from tests.backbone import SCHEDULER, at, fire, pump, run_engine, setup_exchange
 from tests.conftest import FakeContext
-from tests.helpers import EXCHANGES, MEMBERSHIP, RESTRICTIONS, WISHLIST, Api, items, meta, profile
+from tests.helpers import EXCHANGES, MEMBERSHIP, WISHLIST, Api, items, meta, profile
 
 DRAW = Api("api_draw")
 REG_CLOSE, AUTOSTART = "2026-12-06T10:00:00Z", "2026-12-07T10:00:00Z"
@@ -150,28 +150,6 @@ def test_auto_start_runs_the_draw(bb):
     fire(bb, ex["id"], "draw_autostart")
     m = meta(ex["id"])
     assert m["status"] == sm.DRAW_READY and m["drawRequestedBy"] == "auto"
-
-
-# ---------------------------------------------------------------- infeasible (correction C9)
-def test_infeasible_draw_is_recorded_and_dismissed_at_the_deadline(bb):
-    ex = setup_exchange(bb, active=3)
-    pids = users_of(ex["id"])
-    for other in ("a0", "a1"):  # org refuses to give to both others: org has no possible recipient
-        s, body, _ = RESTRICTIONS.call("POST", f"/exchanges/{ex['id']}/restrictions", "org",
-                                       {"otherParticipantId": pids[other], "direction": "NOT_GIVE_TO"})
-        assert s == 201, body
-    at(REG_CLOSE)
-    fire(bb, ex["id"], "registration_close")
-    DRAW.call("POST", f"/exchanges/{ex['id']}/draw", "org")
-    pump(bb, ex["id"])
-    m = meta(ex["id"])
-    assert m["status"] == sm.PLANNING and m["lastDrawOutcome"] == "INFEASIBLE"
-    assert DRAW.call("GET", f"/exchanges/{ex['id']}/draw", "org")[1]["state"] == "infeasible"
-    assert "DRAW_INFEASIBLE" in [a["eventType"] for a in items(ex["id"], "AUDIT#")]
-    at(PLANNING_DEADLINE)
-    fire(bb, ex["id"], "planning_close")
-    m = meta(ex["id"])
-    assert m["status"] == sm.DISMISSED and m["terminalReason"] == "NO_VALID_DRAW"
 
 
 # ---------------------------------------------------------------- withdrawal during planning (§3.3)

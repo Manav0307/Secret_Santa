@@ -42,8 +42,10 @@ def _draw_view(meta: dict) -> dict:
     draw = draws.current_draw(meta)
     if draw:
         state = "recalculating" if meta.get("drawStale") else draw["status"]
-    elif meta.get("lastDrawOutcome") == "INFEASIBLE":
-        state = "infeasible"
+    elif meta["status"] == sm.RESOLUTION_PENDING:
+        state = "needs_consent"   # see GET /resolution
+    elif meta.get("lastSolverResult") == "UNKNOWN":
+        state = "undetermined"    # solver timed out; a retry runs automatically
     elif meta.get("drawRequestedAt"):
         state = "queued"
     else:
@@ -60,6 +62,7 @@ def _draw_view(meta: dict) -> dict:
         "recalculating": bool(meta.get("drawStale")),
         "drawRequestedAt": meta.get("drawRequestedAt"),
         "lastDrawOutcome": meta.get("lastDrawOutcome"),
+        "lastSolverResult": meta.get("lastSolverResult"),
     }
 
 

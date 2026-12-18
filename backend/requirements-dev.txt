@@ -4,6 +4,7 @@ moto[secretsmanager,cognitoidp]
 pytest
 ruff
 
-# solver (Phase 4); ortools joins in Phase 5
+# solver (Phases 4-5), same pins as solver/requirements.txt
 numpy==2.5.5
 scipy==1.18.1
+ortools==9.15.6755

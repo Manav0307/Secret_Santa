@@ -27,7 +27,7 @@ class BadInput(ValueError):
 def _parse(event: dict) -> tuple[str, list[str], set[tuple[str, str]], dict[str, str], int | None]:
     mode = event.get("mode", "initial")
     if mode not in ("initial", "min_change"):
-        raise BadInput("mode must be initial or min_change")
+        raise BadInput("mode must be initial, min_change or relax")
     people = event.get("participants")
     if not isinstance(people, list) or not all(isinstance(p, str) and p for p in people):
         raise BadInput("participants must be a list of ids")
@@ -92,7 +92,16 @@ def solve(event: dict) -> dict:
 
 def handler(event, context):
     try:
-        result = solve(event if isinstance(event, dict) else json.loads(event))
+        event = event if isinstance(event, dict) else json.loads(event)
+        if event.get("mode") == "relax":
+            import relax  # CP-SAT is only loaded when needed (cold start)
+
+            try:
+                result = relax.solve(event)
+            except relax.BadInput as exc:
+                raise BadInput(str(exc)) from None
+        else:
+            result = solve(event)
     except BadInput as exc:
         result = {"status": "ERROR", "error": str(exc)}
     print(json.dumps({"level": "INFO", "message": "solve done", "status": result["status"],

@@ -33,6 +33,7 @@ os.environ.update({
 })
 os.environ.pop("AWS_PROFILE", None)
 sys.path.insert(0, str(BACKEND / "layers" / "common"))
+sys.path.append(str(BACKEND / "solver"))  # solver/app.py imports relax lazily, as in the image
 
 from santa import clock, db, pagination  # noqa: E402
 

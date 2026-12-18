@@ -45,7 +45,12 @@ def _kind(status: str, exchange_id: str, deadline: str) -> str | None:
         if not meta.get("drawRequestedAt") and meta.get("drawAutoStartAt") == deadline:
             return schedules.DRAW_AUTOSTART
         return schedules.PLANNING_CLOSE
-    if status in (sm.DRAW_READY, sm.RESOLUTION_PENDING):
+    if status == sm.RESOLUTION_PENDING:
+        meta = db.get(keys.ex_pk(exchange_id), keys.META, consistent=False) or {}
+        if meta.get("activeRound") and meta.get("activeRoundExpiresAt") == deadline:
+            return schedules.round_expire_kind(meta["activeCycle"], meta["activeRound"])
+        return schedules.PLANNING_CLOSE
+    if status == sm.DRAW_READY:
         return schedules.PLANNING_CLOSE
     if status == sm.FINALIZED:
         return schedules.COMPLETE
