@@ -1,0 +1,44 @@
+# SAM CLI configuration. Committed; contains no secrets.
+# Every sam command uses the Manav_dev_ profile and ap-southeast-2.
+# App settings (base URL, SES sender, alert email) live in SSM Parameter Store under
+# /secretsanta/<stage>/..., not here.
+version = 0.1
+
+[default.global.parameters]
+profile = "Manav_dev_"
+region  = "ap-southeast-2"
+
+[default.build.parameters]
+cached        = true
+parallel      = true
+use_container = true    # build in a Linux container so compiled wheels match Lambda
+
+[default.validate.parameters]
+lint = true
+
+# --config-env dev/prod reads only that environment's sections, so profile and region are repeated.
+[dev.global.parameters]
+profile = "Manav_dev_"
+region  = "ap-southeast-2"
+
+[prod.global.parameters]
+profile = "Manav_dev_"
+region  = "ap-southeast-2"
+
+[dev.deploy.parameters]
+stack_name          = "secret-santa-dev"
+resolve_s3          = true
+resolve_image_repos = true
+capabilities        = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+parameter_overrides = "Stage=dev"
+tags                = "Project=SecretSanta Stage=dev Owner=Manav"
+confirm_changeset   = false
+
+[prod.deploy.parameters]
+stack_name          = "secret-santa-prod"
+resolve_s3          = true
+resolve_image_repos = true
+capabilities        = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+parameter_overrides = "Stage=prod AppBaseUrl=/secretsanta/prod/app-base-url"
+tags                = "Project=SecretSanta Stage=prod Owner=Manav"
+confirm_changeset   = true    # always review prod changes before applying

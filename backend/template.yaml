@@ -1,0 +1,344 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Secret Santa backend (design: secret_santa_backend_design.md). Phase 1 foundation:
+  KMS key, DynamoDB table, Cognito, HTTP API with JWT auth, shared layer, fn-auth-sync, fn-api-me.
+
+Parameters:
+  Stage:
+    Type: String
+    AllowedValues: [dev, prod]
+    Description: Deployment stage.
+  AppBaseUrl:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /secretsanta/dev/app-base-url
+    Description: SSM parameter holding the frontend's base URL (CORS origin, links in emails).
+
+Conditions:
+  IsProd: !Equals [!Ref Stage, prod]
+  IsDev: !Equals [!Ref Stage, dev]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [x86_64]
+    Tracing: Active
+    MemorySize: 512
+    Timeout: 10
+    Layers: [!Ref CommonLayer]
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        TABLE_NAME: !Ref Table
+        APP_BASE_URL: !Ref AppBaseUrl
+        POWERTOOLS_SERVICE_NAME: secret-santa
+        POWERTOOLS_LOG_LEVEL: INFO
+        POWERTOOLS_METRICS_NAMESPACE: SecretSanta
+
+Resources:
+  # ---------------------------------------------------------------- encryption + data
+  TableKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub Secret Santa ${Stage} table encryption key
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: kms:*
+            Resource: "*"
+          - Sid: AllowUseThroughDynamoDB
+            Effect: Allow
+            Principal: { AWS: "*" }
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:CreateGrant, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:CallerAccount: !Ref AWS::AccountId
+                kms:ViaService: !Sub dynamodb.${AWS::Region}.amazonaws.com
+
+  TableKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/secretsanta-${Stage}
+      TargetKeyId: !Ref TableKey
+
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub SecretSanta-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+        - { AttributeName: GSI2PK, AttributeType: S }
+        - { AttributeName: GSI2SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI2
+          KeySchema:
+            - { AttributeName: GSI2PK, KeyType: HASH }
+            - { AttributeName: GSI2SK, KeyType: RANGE }
+          Projection: { ProjectionType: KEYS_ONLY }
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt TableKey.Arn
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+
+  # ---------------------------------------------------------------- auth (Cognito)
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub secret-santa-${Stage}
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your Secret Santa verification code
+        EmailMessage: "Your Secret Santa verification code is {####}"
+      LambdaConfig:
+        PostConfirmation: !GetAtt AuthSyncFunction.Arn
+      DeletionProtection: !If [IsProd, ACTIVE, INACTIVE]
+
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: web
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
+
+  CliTestsClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: IsDev
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: cli-tests
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
+
+  AuthSyncInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt AuthSyncFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # ---------------------------------------------------------------- HTTP API
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/santa-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: v1
+      FailOnWarnings: true
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: !If
+                - IsDev
+                - [!Ref WebClient, !Ref CliTestsClient]
+                - [!Ref WebClient]
+      CorsConfiguration:
+        # Exactly the app's origin from SSM (dev: http://localhost:5173). SAM can't handle !If
+        # here, so a second dev origin (localhost + Amplify URL) will be added in Phase 8.
+        AllowOrigins: [!Ref AppBaseUrl]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type, Idempotency-Key, If-Match]
+        ExposeHeaders: [ETag]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 50
+        ThrottlingBurstLimit: 100
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogs.Arn
+        Format: >-
+          {"requestId":"$context.requestId","routeKey":"$context.routeKey","status":"$context.status",
+          "latencyMs":"$context.responseLatency","integrationLatencyMs":"$context.integrationLatency",
+          "sourceIp":"$context.identity.sourceIp","userAgent":"$context.identity.userAgent",
+          "requestTime":"$context.requestTime","authorizerError":"$context.authorizer.error",
+          "integrationError":"$context.integrationErrorMessage"}
+
+  # ---------------------------------------------------------------- shared code layer
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub secret-santa-common-${Stage}
+      Description: Shared santa package + Powertools, Pydantic, ULID, tzdata
+      ContentUri: layers/common/
+      CompatibleRuntimes: [python3.13]
+      CompatibleArchitectures: [x86_64]
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.13
+      BuildArchitecture: x86_64
+
+  # ---------------------------------------------------------------- functions
+  AuthSyncLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-auth-sync-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  AuthSyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-auth-sync-${Stage}
+      Description: Cognito PostConfirmation -> create USER#<sub>/PROFILE
+      CodeUri: functions/auth_sync/
+      Handler: app.handler
+      MemorySize: 256
+      Timeout: 5
+      LoggingConfig:
+        LogGroup: !Ref AuthSyncLogGroup
+        LogFormat: JSON
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt Table.Arn
+            - Effect: Deny
+              Action: dynamodb:Scan
+              Resource: "*"
+
+  ApiMeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-me-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiMeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-me-${Stage}
+      Description: GET /health, /me profile (design 3.1)
+      CodeUri: functions/api_me/
+      Handler: app.handler
+      Timeout: 15
+      LoggingConfig:
+        LogGroup: !Ref ApiMeLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          CURSOR_SECRET_ID: !Sub secretsanta/${Stage}/cursor-key
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt Table.Arn
+                - !Sub "${Table.Arn}/index/*"
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:secretsanta/${Stage}/cursor-key-*"
+            - Effect: Deny
+              Action: dynamodb:Scan
+              Resource: "*"
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /health
+            Auth:
+              Authorizer: NONE
+        GetMe:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /me }
+        PatchMe:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: /me }
+
+  # ---------------------------------------------------------------- ops alerts
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ops-alerts-${Stage}
+      DisplayName: Secret Santa alerts
+
+  OpsAlertsEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OpsAlertsTopic
+      Protocol: email
+      Endpoint: !Sub "{{resolve:ssm:/secretsanta/${Stage}/ops-alert-email}}"
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API (stage v1)
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1
+  UserPoolId:
+    Value: !Ref UserPool
+  WebClientId:
+    Value: !Ref WebClient
+  CliTestsClientId:
+    Condition: IsDev
+    Value: !Ref CliTestsClient
+  TableName:
+    Value: !Ref Table
+  OpsAlertsTopicArn:
+    Value: !Ref OpsAlertsTopic

@@ -1,0 +1,4 @@
+aws-lambda-powertools[tracer]==3.42.1
+pydantic==2.14.4
+python-ulid==3.2.1
+tzdata==2026.6

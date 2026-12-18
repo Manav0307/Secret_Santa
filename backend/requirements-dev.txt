@@ -1,0 +1,5 @@
+-r layers/common/requirements.txt
+boto3
+moto[secretsmanager,cognitoidp]
+pytest
+ruff

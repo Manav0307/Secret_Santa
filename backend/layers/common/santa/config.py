@@ -1,0 +1,21 @@
+"""Runtime configuration, read from environment variables set by template.yaml."""
+
+import os
+
+STAGE = os.environ.get("STAGE", "dev")
+TABLE_NAME = os.environ.get("TABLE_NAME", f"SecretSanta-{STAGE}")
+APP_BASE_URL = os.environ.get("APP_BASE_URL", "http://localhost:5173")
+CURSOR_SECRET_ID = os.environ.get("CURSOR_SECRET_ID", f"secretsanta/{STAGE}/cursor-key")
+
+# Only set for local tests / DynamoDB Local; never set in AWS.
+DYNAMODB_ENDPOINT = os.environ.get("DYNAMODB_ENDPOINT") or None
+
+# Per-user limits (design §3.1)
+MAX_ORGANIZED_ACTIVE = 10
+MAX_PARTICIPATING_ACTIVE = 25
+
+# Days after a terminal state before an exchange is purged (design §5.4)
+PURGE_AFTER_DAYS = int(os.environ.get("PURGE_AFTER_DAYS", "90"))
+
+# Delay between exchangeAt and automatic completion (48 h in prod; shortened in dev, correction C7)
+COMPLETION_DELAY_HOURS = float(os.environ.get("COMPLETION_DELAY_HOURS", "48"))

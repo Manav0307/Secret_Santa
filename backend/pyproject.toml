@@ -1,0 +1,20 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+extend-exclude = [".aws-sam", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101"]  # asserts are fine in tests
+
+[tool.ruff.lint.isort]
+known-first-party = ["santa", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106"]
+"scripts/**" = ["S603"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["integration: needs DynamoDB Local on localhost:8000"]

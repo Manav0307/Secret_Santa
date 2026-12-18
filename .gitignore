@@ -1,0 +1,32 @@
+# Credentials and local env: never commit
+.aws/
+.env
+.env.*
+*.pem
+
+# SAM build output
+.aws-sam/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local test-user passwords created by backend/scripts/create_test_user.py
+backend/scripts/.test-users.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Frontend (Phase 8)
+node_modules/
+dist/
+
+phases/
