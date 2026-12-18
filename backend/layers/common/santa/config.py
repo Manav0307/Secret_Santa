@@ -10,6 +10,13 @@ CURSOR_SECRET_ID = os.environ.get("CURSOR_SECRET_ID", f"secretsanta/{STAGE}/curs
 # Only set for local tests / DynamoDB Local; never set in AWS.
 DYNAMODB_ENDPOINT = os.environ.get("DYNAMODB_ENDPOINT") or None
 
+# Event backbone (Phase 3): engine queue and EventBridge Scheduler settings
+ENGINE_QUEUE_URL = os.environ.get("ENGINE_QUEUE_URL", "")
+ENGINE_QUEUE_ARN = os.environ.get("ENGINE_QUEUE_ARN", "")
+STREAM_FAILURES_QUEUE_URL = os.environ.get("STREAM_FAILURES_QUEUE_URL", "")
+SCHEDULE_GROUP = os.environ.get("SCHEDULE_GROUP", f"secret-santa-{STAGE}")
+SCHEDULER_ROLE_ARN = os.environ.get("SCHEDULER_ROLE_ARN", "")
+
 # Per-user limits (design §3.1)
 MAX_ORGANIZED_ACTIVE = 10
 MAX_PARTICIPATING_ACTIVE = 25

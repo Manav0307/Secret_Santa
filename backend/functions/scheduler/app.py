@@ -1,0 +1,95 @@
+"""fn-scheduler: safety-net sweep and daily jobs (design §5.4).
+
+* `{"job": "sweep"}` (every 5 minutes): finds exchanges whose next deadline has passed through
+  GSI2 (`SCHED#<status>`, `GSI2SK <= "<now>#~"`) and sends the deadline message to the engine
+  queue. The body is byte-for-byte the one the EventBridge schedule sends, so the queue's
+  content-based deduplication drops the copy when both fire; the engine ignores late duplicates.
+* `{"job": "daily"}` (03:00 UTC): resets `inviteRotationsToday` on exchanges in registration.
+"""
+
+from aws_lambda_powertools import Tracer
+
+from santa import clock, db, keys, schedules
+from santa import state_machine as sm
+from santa.log import get_logger
+
+logger = get_logger()
+tracer = Tracer()
+
+
+def _due(status: str, until: str) -> list[tuple[str, str]]:
+    """(exchangeId, deadline) for every exchange in `status` whose GSI2 deadline is <= until."""
+    out, start = [], None
+    while True:
+        kwargs = {
+            "IndexName": "GSI2",
+            "KeyConditionExpression": "GSI2PK = :pk AND GSI2SK <= :until",
+            "ExpressionAttributeValues": {":pk": f"SCHED#{status}", ":until": f"{until}#~"},
+        }
+        if start:
+            kwargs["ExclusiveStartKey"] = start
+        resp = db.table().query(**kwargs)
+        for item in resp.get("Items", []):
+            deadline, _, exchange_id = item["GSI2SK"].rpartition("#")
+            out.append((exchange_id, deadline))
+        start = resp.get("LastEvaluatedKey")
+        if not start:
+            return out
+
+
+def _kind(status: str, exchange_id: str, deadline: str) -> str | None:
+    if status == sm.REGISTRATION:
+        return schedules.REGISTRATION_CLOSE
+    if status == sm.PLANNING:
+        meta = db.get(keys.ex_pk(exchange_id), keys.META, consistent=False) or {}
+        if not meta.get("drawRequestedAt") and meta.get("drawAutoStartAt") == deadline:
+            return schedules.DRAW_AUTOSTART
+        return schedules.PLANNING_CLOSE
+    if status in (sm.DRAW_READY, sm.RESOLUTION_PENDING):
+        return schedules.PLANNING_CLOSE
+    if status == sm.FINALIZED:
+        return schedules.COMPLETE
+    return None
+
+
+def sweep() -> int:
+    now = clock.now_iso()
+    sent = 0
+    for status in sm.NON_TERMINAL:
+        for exchange_id, deadline in _due(status, now):
+            kind = _kind(status, exchange_id, deadline)
+            if kind:
+                schedules.send_now(exchange_id, schedules.deadline_message(exchange_id, kind, deadline))
+                sent += 1
+                logger.info("overdue deadline sent", extra={"exchangeId": exchange_id, "kind": kind})
+    return sent
+
+
+def reset_invite_counters() -> int:
+    reset = 0
+    for exchange_id, _ in _due(sm.REGISTRATION, "~"):  # every exchange in registration
+        try:
+            db.table().update_item(
+                Key={"PK": keys.ex_pk(exchange_id), "SK": keys.META},
+                UpdateExpression="SET inviteRotationsToday = :zero",
+                ConditionExpression="#s = :reg AND inviteRotationsToday > :zero",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":zero": 0, ":reg": sm.REGISTRATION},
+            )
+            reset += 1
+        except Exception as exc:
+            if not db.is_conditional_failure(exc):
+                raise
+    return reset
+
+
+@logger.inject_lambda_context(clear_state=True)
+@tracer.capture_lambda_handler
+def handler(event, context):
+    job = (event or {}).get("job", "sweep")
+    if job == "daily":
+        result = {"job": job, "inviteCountersReset": reset_invite_counters()}
+    else:
+        result = {"job": "sweep", "sent": sweep()}
+    logger.info("scheduler run done", extra=result)
+    return result

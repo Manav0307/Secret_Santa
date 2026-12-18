@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend. Phases 1-2: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
-  shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs.
+  Secret Santa backend. Phases 1-3: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs,
+  event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep).
 
 Parameters:
   Stage:
@@ -499,6 +500,230 @@ Resources:
         Delete:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/exchanges/{id}/restrictions/{rid}" }
+
+  # ---------------------------------------------------------------- event backbone (Phase 3)
+  EngineDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub engine-dlq-${Stage}.fifo
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600   # 14 days
+      SqsManagedSseEnabled: true
+
+  EngineQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub engine-${Stage}.fifo
+      FifoQueue: true
+      # On, because EventBridge Scheduler can't set a MessageDeduplicationId on its SQS target.
+      # The router always passes an explicit dedupId, which takes precedence over the content hash.
+      ContentBasedDeduplication: true
+      DeduplicationScope: queue
+      VisibilityTimeout: 720
+      MessageRetentionPeriod: 345600    # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EngineDLQ.Arn
+        maxReceiveCount: 5
+
+  StreamFailuresQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub stream-failures-${Stage}
+      MessageRetentionPeriod: 1209600   # 14 days
+      SqsManagedSseEnabled: true
+
+  EngineScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub secret-santa-${Stage}
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Lets EventBridge Scheduler send per-exchange deadline messages to the engine queue.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: send-to-engine-queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt EngineQueue.Arn
+
+  StreamRouterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-stream-router-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  StreamRouterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-stream-router-${Stage}
+      Description: Table stream (EVT# inserts only) -> engine FIFO queue (design 1, 2)
+      CodeUri: functions/stream_router/
+      Handler: app.handler
+      MemorySize: 256
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref StreamRouterLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          ENGINE_QUEUE_URL: !Ref EngineQueue
+          STREAM_FAILURES_QUEUE_URL: !Ref StreamFailuresQueue
+      Policies:
+        - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt StreamFailuresQueue.QueueName }
+      Events:
+        TableStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Table.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 1
+            ParallelizationFactor: 1
+            BisectBatchOnFunctionError: true
+            MaximumRetryAttempts: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            DestinationConfig:
+              OnFailure:
+                Type: SQS
+                Destination: !GetAtt StreamFailuresQueue.Arn
+            FilterCriteria:
+              Filters:
+                # EVT# only (correction C8); NOTIF# is added in Phase 6. Checked by a test.
+                - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"SK":{"S":[{"prefix":"EVT#"}]}}}}'
+
+  ExchangeEngineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-exchange-engine-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ExchangeEngineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-exchange-engine-${Stage}
+      Description: Serialized per-exchange workflow engine (design 5.1)
+      CodeUri: functions/exchange_engine/
+      Handler: app.handler
+      Timeout: 120          # queue visibility timeout (720 s) is 6x this
+      LoggingConfig:
+        LogGroup: !Ref ExchangeEngineLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          ENGINE_QUEUE_URL: !Ref EngineQueue
+          ENGINE_QUEUE_ARN: !GetAtt EngineQueue.Arn
+          SCHEDULE_GROUP: !Ref EngineScheduleGroup
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerRole.Arn
+      Policies:
+        - !Ref ApiTableAccessPolicy   # no ASSIGN# fence: the engine writes assignments from Phase 4
+        - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
+        - Statement:
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - scheduler:UpdateSchedule
+                - scheduler:DeleteSchedule
+                - scheduler:GetSchedule
+              Resource: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/secret-santa-${Stage}/*"
+            - Effect: Allow
+              Action: scheduler:ListSchedules   # no resource-level permissions for List
+              Resource: "*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SchedulerRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: scheduler.amazonaws.com
+      Events:
+        EngineQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EngineQueue.Arn
+            BatchSize: 1
+
+  SchedulerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-scheduler-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  SchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-scheduler-${Stage}
+      Description: 5-minute overdue-deadline sweep and daily jobs (design 5.4)
+      CodeUri: functions/scheduler/
+      Handler: app.handler
+      MemorySize: 256
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref SchedulerLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          ENGINE_QUEUE_URL: !Ref EngineQueue
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+        - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
+      Events:
+        Sweep:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Input: '{"job":"sweep"}'
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 3 * * ? *)
+            Input: '{"job":"daily"}'
+
+  EngineDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub santa-${Stage}-engine-dlq-not-empty
+      AlarmDescription: An engine message failed 5 times. Inspect engine-dlq and the engine logs.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt EngineDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  StreamFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub santa-${Stage}-stream-failures-not-empty
+      AlarmDescription: An outbox event could not be routed. Inspect stream-failures and the router logs.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt StreamFailuresQueue.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
 
   # ---------------------------------------------------------------- ops alerts
   OpsAlertsTopic:
