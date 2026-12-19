@@ -3,7 +3,7 @@
 from botocore.exceptions import ClientError
 
 from santa import clock, db, keys
-from santa.errors import NotFound
+from santa.errors import Forbidden, NotFound
 
 MAX_DISPLAY_NAME = 50
 
@@ -36,8 +36,17 @@ def new_profile_item(user_id: str, email: str | None, name: str | None = None) -
 
 
 def ensure_profile(user_id: str, claims: dict) -> dict:
-    """Read my profile; if the sign-up trigger never ran, create it from the token claims."""
+    """Read my profile; if the sign-up trigger never ran, create it from the token claims.
+
+    A deleted account leaves a short-lived tombstone (deletedAt), so a token that is still valid
+    for up to an hour after deletion can't quietly create a new profile. While a deletion is
+    pending, nothing new can start either (it would block the deletion).
+    """
     item = db.get(keys.user_pk(user_id), keys.PROFILE)
+    if item and item.get("deletedAt"):
+        raise Forbidden("This account has been deleted.")
+    if item and item.get("deletionRequestedAt"):
+        raise Forbidden("This account is being deleted.")
     if item:
         return item
     if not claims.get("email"):

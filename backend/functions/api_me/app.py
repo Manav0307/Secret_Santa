@@ -1,7 +1,7 @@
 """fn-api-me: health check, my profile and my exchanges (design §3.1).
 
 Routes: GET /health, GET /me, PATCH /me (with display-name propagation), GET /me/exchanges,
-GET /me/notifications, POST /me/notifications/{notificationId}/read. DELETE /me arrives in Phase 7.
+GET /me/notifications, POST /me/notifications/{notificationId}/read, DELETE /me (account deletion).
 """
 
 import base64
@@ -13,9 +13,9 @@ from aws_lambda_powertools.logging import correlation_paths
 from botocore.exceptions import ClientError
 from pydantic import Field, field_validator, model_validator
 
-from santa import api, auth, clock, config, db, keys, pagination, profiles, views
+from santa import api, auth, clock, config, db, events, keys, pagination, profiles, views
 from santa import state_machine as sm
-from santa.errors import NotFound, ValidationError
+from santa.errors import AccountInUse, AlreadyExists, NotFound, ValidationError
 from santa.log import get_logger
 from santa.models import StrictModel
 
@@ -197,6 +197,41 @@ def my_exchanges():
             "counts": {"joined": meta.get("joinedCount", 0), "active": meta.get("activeCount", 0)},
         })
     return {"items": out, "nextCursor": pagination.encode(last)}
+
+
+# ---------------------------------------------------------------- account deletion (§3.1)
+@app.delete("/me")
+def delete_me():
+    """Blocked while I organize a running exchange or take part in a FINALIZED one. Otherwise 202:
+    the engine withdraws me (with redraws), erases my data and deletes my login."""
+    uid = _uid()
+    profile = db.get(keys.user_pk(uid), keys.PROFILE) or _ensure_profile(uid)
+    if profile.get("deletedAt"):
+        return api.json_response({"status": "deleted"}, 202)
+    if not profile.get("deletionRequestedAt"):
+        organized, parts = _all_gsi1(uid, "ORG#"), _all_gsi1(uid, "PART#")
+        ex_ids = {_exchange_id_of(e) for e in organized + parts}
+        metas = db.batch_get([(keys.ex_pk(x), keys.META) for x in ex_ids]) if ex_ids else {}
+
+        def status(entry):
+            return (metas.get((keys.ex_pk(_exchange_id_of(entry)), keys.META)) or {}).get("status")
+        if any(status(o) and status(o) not in sm.TERMINAL for o in organized):
+            raise AccountInUse("You organize an exchange that is still running. Cancel it first.")
+        if any(status(p) == sm.FINALIZED and p.get("status") == "active" for p in parts):
+            raise AccountInUse("You take part in an exchange whose draw is final. "
+                               "Report an issue to the organizer instead.")
+        try:
+            db.transact([
+                db.update(keys.user_pk(uid), keys.PROFILE, "SET deletionRequestedAt = :now",
+                          condition="attribute_exists(PK) AND attribute_not_exists(deletionRequestedAt)",
+                          values={":now": clock.now_iso()}),
+                db.put(events.user_engine_event(uid, "ACCOUNT_DELETION", {}, dedup_id=f"{uid}-account-deletion")),
+            ])
+        except AlreadyExists:
+            pass  # requested twice at once: one request is enough
+        logger.info("account deletion requested")
+    return api.json_response({"status": "deletion_scheduled",
+                              "message": "Your account and personal data are being deleted."}, 202)
 
 
 # ---------------------------------------------------------------- notifications (§3.1)

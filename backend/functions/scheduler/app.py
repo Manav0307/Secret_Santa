@@ -4,12 +4,17 @@
   GSI2 (`SCHED#<status>`, `GSI2SK <= "<now>#~"`) and sends the deadline message to the engine
   queue. The body is byte-for-byte the one the EventBridge schedule sends, so the queue's
   content-based deduplication drops the copy when both fire; the engine ignores late duplicates.
-* `{"job": "daily"}` (03:00 UTC): resets `inviteRotationsToday` on exchanges in registration.
+* `{"job": "daily"}` (03:00 UTC): resets `inviteRotationsToday` on exchanges in registration, and
+  queues a `PURGE_EXCHANGE` message for every terminal exchange whose 90-day retention ended
+  (GSI2 `PURGE`, `purgeAt <= now`). The engine deletes the data: it already may touch ASSIGN#
+  items, so no extra permission is needed here.
 """
+
+import json
 
 from aws_lambda_powertools import Tracer
 
-from santa import clock, db, draws, keys, schedules
+from santa import aws, clock, config, db, draws, keys, schedules
 from santa import state_machine as sm
 from santa.log import get_logger
 
@@ -96,6 +101,28 @@ def cleanup_staging() -> int:
     return cleaned
 
 
+def queue_purges() -> int:
+    """One PURGE_EXCHANGE message per exchange past its retention (design §5.4)."""
+    now, queued, start = clock.now_iso(), 0, None
+    while True:
+        kwargs = {"IndexName": "GSI2", "KeyConditionExpression": "GSI2PK = :pk AND GSI2SK <= :until",
+                  "ExpressionAttributeValues": {":pk": keys.PURGE, ":until": f"{now}#~"}}
+        if start:
+            kwargs["ExclusiveStartKey"] = start
+        resp = db.table().query(**kwargs)
+        for item in resp.get("Items", []):
+            purge_at, _, exchange_id = item["GSI2SK"].rpartition("#")
+            aws.sqs().send_message(
+                QueueUrl=config.ENGINE_QUEUE_URL, MessageGroupId=exchange_id,
+                MessageDeduplicationId=f"{exchange_id}-purge",
+                MessageBody=json.dumps({"type": "PURGE_EXCHANGE", "exchangeId": exchange_id, "purgeAt": purge_at},
+                                       sort_keys=True, separators=(",", ":")))
+            queued += 1
+        start = resp.get("LastEvaluatedKey")
+        if not start:
+            return queued
+
+
 def reset_invite_counters() -> int:
     reset = 0
     for exchange_id, _ in _due(sm.REGISTRATION, "~"):  # every exchange in registration
@@ -119,7 +146,7 @@ def reset_invite_counters() -> int:
 def handler(event, context):
     job = (event or {}).get("job", "sweep")
     if job == "daily":
-        result = {"job": job, "inviteCountersReset": reset_invite_counters()}
+        result = {"job": job, "inviteCountersReset": reset_invite_counters(), "purgesQueued": queue_purges()}
     else:
         result = {"job": "sweep", "sent": sweep(), "stagingCleaned": cleanup_staging()}
     logger.info("scheduler run done", extra=result)

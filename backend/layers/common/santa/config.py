@@ -53,6 +53,9 @@ EMAIL_SANDBOX = os.environ.get("EMAIL_SANDBOX", "false").lower() == "true"
 EMAIL_REDIRECTS_JSON = os.environ.get("EMAIL_REDIRECTS", "{}")
 SEND_INTERVAL_S = float(os.environ.get("SEND_INTERVAL_S", "0"))  # per notifier instance (SES rate limit)
 
+# Cognito user pool (account deletion deletes the login, Phase 7)
+USER_POOL_ID = os.environ.get("USER_POOL_ID", "")
+
 # Days after a terminal state before an exchange is purged (design §5.4)
 PURGE_AFTER_DAYS = int(os.environ.get("PURGE_AFTER_DAYS", "90"))
 

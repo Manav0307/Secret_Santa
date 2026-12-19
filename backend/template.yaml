@@ -1,11 +1,12 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend. Phases 1-6: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  Secret Santa backend. Phases 1-7: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
   shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs,
   event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep),
   solver container, draw lifecycle, infeasibility resolution (consent rounds),
-  notifications (notify queue, SES emails, reminders) and incidents.
+  notifications (notify queue, SES emails, reminders), incidents, account deletion, data purge,
+  dashboard, alarms and saved log queries.
 
 Parameters:
   Stage:
@@ -31,8 +32,8 @@ Mappings:
     prod:
       FastSchedules: "false"
       CompletionDelayHours: "48"
-      EmailSandbox: "false"
-      SendIntervalSeconds: "0.2"
+      EmailSandbox: "true"            # until SES production access is granted, then "false"
+      SendIntervalSeconds: "2"        # sandbox rate (1 email/s); "0.2" once production access is granted
 
 Globals:
   Function:
@@ -365,7 +366,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub fn-api-me-${Stage}
-      Description: GET /health, /me, /me/exchanges (design 3.1)
+      Description: GET /health, /me, /me/exchanges, notifications, DELETE /me (design 3.1)
       CodeUri: functions/api_me/
       Handler: app.handler
       Runtime: python3.13
@@ -392,6 +393,9 @@ Resources:
         PatchMe:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: /me }
+        DeleteMe:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: /me }
         MyExchanges:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /me/exchanges }
@@ -816,6 +820,7 @@ Resources:
           SCHEDULE_GROUP: !Ref EngineScheduleGroup
           SCHEDULER_ROLE_ARN: !GetAtt SchedulerRole.Arn
           SOLVER_FUNCTION_NAME: !Ref SolverFunction
+          USER_POOL_ID: !Ref UserPool
       Policies:
         - !Ref ApiTableAccessPolicy   # no ASSIGN# fence: the engine stages and reads assignments
         - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
@@ -841,6 +846,10 @@ Resources:
               Condition:
                 StringEquals:
                   iam:PassedToService: scheduler.amazonaws.com
+        - Statement:
+            - Effect: Allow   # account deletion removes the login (design 3.1)
+              Action: cognito-idp:AdminDeleteUser
+              Resource: !GetAtt UserPool.Arn
       Events:
         EngineQueue:
           Type: SQS
@@ -1061,6 +1070,331 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref OpsAlertsTopic]
+
+  # ---------------------------------------------------------------- monitoring (Phase 7, design 11.2)
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "More than 2% of API requests failed with 5xx over 5 minutes (at least 20 requests)."
+      AlarmName: !Sub santa-${Stage}-api-5xx-rate
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/ApiGateway, MetricName: 5xx, Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }, { Name: Stage, Value: v1 }] }
+            Period: 300
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/ApiGateway, MetricName: Count, Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }, { Name: Stage, Value: v1 }] }
+            Period: 300
+            Stat: Sum
+        - Id: rate
+          Label: 5xx percent
+          Expression: IF(requests >= 20, 100 * errors / requests, 0)
+          ReturnData: true
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  EngineErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "fn-exchange-engine failed at least once in 5 minutes. Check its logs (saved query errors-by-function)."
+      AlarmName: !Sub santa-${Stage}-engine-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ExchangeEngineFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  SolverErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "fn-solver failed at least once in 5 minutes. Check its logs (saved query errors-by-function)."
+      AlarmName: !Sub santa-${Stage}-solver-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref SolverFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  SchedulerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "fn-scheduler failed at least once in 5 minutes. Check its logs (saved query errors-by-function)."
+      AlarmName: !Sub santa-${Stage}-scheduler-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref SchedulerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  EngineQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "The oldest engine message waited over 5 minutes: the engine is stuck or failing."
+      AlarmName: !Sub santa-${Stage}-engine-queue-age
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{ Name: QueueName, Value: !GetAtt EngineQueue.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  StreamIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "The stream router is over 60 s behind the table stream."
+      AlarmName: !Sub santa-${Stage}-stream-iterator-age
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions: [{ Name: FunctionName, Value: !Ref StreamRouterFunction }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  TableThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "DynamoDB throttled requests on the table."
+      AlarmName: !Sub santa-${Stage}-dynamodb-throttles
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      Metrics:
+        - Id: reads
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/DynamoDB, MetricName: ReadThrottleEvents, Dimensions: [{ Name: TableName, Value: !Ref Table }] }
+            Period: 300
+            Stat: Sum
+        - Id: writes
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/DynamoDB, MetricName: WriteThrottleEvents, Dimensions: [{ Name: TableName, Value: !Ref Table }] }
+            Period: 300
+            Stat: Sum
+        - Id: throttles
+          Label: throttled requests
+          Expression: FILL(reads, 0) + FILL(writes, 0)
+          ReturnData: true
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  SolverUnknownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "The solver hit its time limit (UNKNOWN) for a resolution search."
+      AlarmName: !Sub santa-${Stage}-solver-unknown
+      Namespace: SecretSanta
+      MetricName: SolverUnknown
+      Dimensions: [{ Name: service, Value: secret-santa }, { Name: stage, Value: !Ref Stage }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  SesBounceRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Account-wide SES bounce rate above 5% (SES pauses sending at 10%)."
+      AlarmName: !Sub santa-${Stage}-ses-bounce-rate
+      Namespace: AWS/SES
+      MetricName: Reputation.BounceRate
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0.05
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  SesComplaintRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: "Account-wide SES complaint rate above 0.1% (SES pauses sending at 0.5%)."
+      AlarmName: !Sub santa-${Stage}-ses-complaint-rate
+      Namespace: AWS/SES
+      MetricName: Reputation.ComplaintRate
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0.001
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
+  QueryErrorsByFunction:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub SecretSanta-${Stage}/errors-by-function
+      LogGroupNames:
+        - !Ref AuthSyncLogGroup
+        - !Ref ApiMeLogGroup
+        - !Ref ApiExchangesLogGroup
+        - !Ref ApiMembershipLogGroup
+        - !Ref ApiWishlistLogGroup
+        - !Ref ApiDrawLogGroup
+        - !Ref ApiResolutionLogGroup
+        - !Ref ApiIncidentsLogGroup
+        - !Ref ApiRestrictionsLogGroup
+        - !Ref SolverLogGroup
+        - !Ref StreamRouterLogGroup
+        - !Ref ExchangeEngineLogGroup
+        - !Ref SchedulerLogGroup
+        - !Ref NotifierLogGroup
+      QueryString: |
+        fields @timestamp, @log, message, exception_name
+        | filter level = "ERROR" or level = "CRITICAL" or @message like /Task timed out/
+        | stats count(*) as errors, latest(message) as lastMessage by @log
+        | sort errors desc
+
+  QuerySlowestRoutes:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub SecretSanta-${Stage}/slowest-routes
+      LogGroupNames:
+        - !Ref ApiAccessLogs
+      QueryString: |
+        fields routeKey, latencyMs
+        | stats count(*) as requests, pct(latencyMs, 95) as p95Ms, max(latencyMs) as maxMs by routeKey
+        | sort p95Ms desc
+        | limit 20
+
+  QueryByCorrelationId:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub SecretSanta-${Stage}/one-correlation-id
+      LogGroupNames:
+        - !Ref AuthSyncLogGroup
+        - !Ref ApiMeLogGroup
+        - !Ref ApiExchangesLogGroup
+        - !Ref ApiMembershipLogGroup
+        - !Ref ApiWishlistLogGroup
+        - !Ref ApiDrawLogGroup
+        - !Ref ApiResolutionLogGroup
+        - !Ref ApiIncidentsLogGroup
+        - !Ref ApiRestrictionsLogGroup
+        - !Ref SolverLogGroup
+        - !Ref StreamRouterLogGroup
+        - !Ref ExchangeEngineLogGroup
+        - !Ref SchedulerLogGroup
+        - !Ref NotifierLogGroup
+        - !Ref ApiAccessLogs
+      QueryString: |
+        fields @timestamp, @log, level, message, exchangeId, status, routeKey
+        | filter correlation_id = "REPLACE_ME" or correlationId = "REPLACE_ME" or requestId = "REPLACE_ME"
+        | sort @timestamp asc
+
+  QueryByExchangeId:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub SecretSanta-${Stage}/one-exchange-id
+      LogGroupNames:
+        - !Ref AuthSyncLogGroup
+        - !Ref ApiMeLogGroup
+        - !Ref ApiExchangesLogGroup
+        - !Ref ApiMembershipLogGroup
+        - !Ref ApiWishlistLogGroup
+        - !Ref ApiDrawLogGroup
+        - !Ref ApiResolutionLogGroup
+        - !Ref ApiIncidentsLogGroup
+        - !Ref ApiRestrictionsLogGroup
+        - !Ref SolverLogGroup
+        - !Ref StreamRouterLogGroup
+        - !Ref ExchangeEngineLogGroup
+        - !Ref SchedulerLogGroup
+        - !Ref NotifierLogGroup
+      QueryString: |
+        fields @timestamp, @log, level, message, kind, drawVersion
+        | filter exchangeId = "REPLACE_ME"
+        | sort @timestamp asc
+
+  QuerySolverRuns:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub SecretSanta-${Stage}/solver-runs
+      LogGroupNames:
+        - !Ref ExchangeEngineLogGroup
+      QueryString: |
+        fields @timestamp, exchangeId, solverMode, solverStatus, solveMs, participants
+        | filter message = "solver run"
+        | sort @timestamp desc
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub SecretSanta-${Stage}
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type":"text","x":0,"y":0,"width":24,"height":1,"properties":{"markdown":"## Secret Santa (${Stage}) - API, functions, data, queues, email, business"}},
+          {"type":"metric","x":0,"y":1,"width":8,"height":6,"properties":{"title":"API requests and errors","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}","Stage","v1"],[".","4xx",".",".",".","."],[".","5xx",".",".",".","."]]}},
+          {"type":"metric","x":8,"y":1,"width":8,"height":6,"properties":{"title":"API latency (ms)","region":"${AWS::Region}","period":300,
+            "metrics":[["AWS/ApiGateway","Latency","ApiId","${HttpApi}","Stage","v1",{"stat":"p95","label":"p95"}],["...",{"stat":"p50","label":"p50"}],[".","IntegrationLatency",".",".",".",".",{"stat":"p95","label":"integration p95"}]]}},
+          {"type":"log","x":16,"y":1,"width":8,"height":6,"properties":{"title":"p95 latency per route (access logs)","region":"${AWS::Region}","view":"table",
+            "query":"SOURCE '${ApiAccessLogs}' | stats count(*) as requests, pct(latencyMs, 95) as p95Ms by routeKey | sort p95Ms desc | limit 15"}},
+          {"type":"metric","x":0,"y":7,"width":8,"height":6,"properties":{"title":"Lambda errors","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/Lambda","Errors","FunctionName","${ExchangeEngineFunction}"],["...","${SolverFunction}"],["...","${SchedulerFunction}"],["...","${StreamRouterFunction}"],["...","${NotifierFunction}"],["...","${ApiExchangesFunction}"],["...","${ApiMembershipFunction}"],["...","${ApiDrawFunction}"]]}},
+          {"type":"metric","x":8,"y":7,"width":8,"height":6,"properties":{"title":"Lambda throttles","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/Lambda","Throttles","FunctionName","${ExchangeEngineFunction}"],["...","${SolverFunction}"],["...","${NotifierFunction}"],["...","${StreamRouterFunction}"]]}},
+          {"type":"metric","x":16,"y":7,"width":8,"height":6,"properties":{"title":"Lambda duration p95 (ms)","region":"${AWS::Region}","stat":"p95","period":300,
+            "metrics":[["AWS/Lambda","Duration","FunctionName","${ExchangeEngineFunction}"],["...","${SolverFunction}"],["...","${NotifierFunction}"],["...","${ApiExchangesFunction}"]]}},
+          {"type":"metric","x":0,"y":13,"width":8,"height":6,"properties":{"title":"DynamoDB consumed capacity","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/DynamoDB","ConsumedReadCapacityUnits","TableName","${Table}"],[".","ConsumedWriteCapacityUnits",".","."]]}},
+          {"type":"metric","x":8,"y":13,"width":8,"height":6,"properties":{"title":"DynamoDB throttles and transaction conflicts","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/DynamoDB","ReadThrottleEvents","TableName","${Table}"],[".","WriteThrottleEvents",".","."],[".","TransactionConflict",".","."]]}},
+          {"type":"metric","x":16,"y":13,"width":8,"height":6,"properties":{"title":"Stream iterator age (ms)","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/Lambda","IteratorAge","FunctionName","${StreamRouterFunction}"]]}},
+          {"type":"metric","x":0,"y":19,"width":8,"height":6,"properties":{"title":"Queue depth","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${EngineQueue.QueueName}"],["...","${NotifyQueue.QueueName}"]]}},
+          {"type":"metric","x":8,"y":19,"width":8,"height":6,"properties":{"title":"Age of oldest message (s)","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/SQS","ApproximateAgeOfOldestMessage","QueueName","${EngineQueue.QueueName}"],["...","${NotifyQueue.QueueName}"]]}},
+          {"type":"metric","x":16,"y":19,"width":8,"height":6,"properties":{"title":"DLQ depth (should be 0)","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${EngineDLQ.QueueName}"],["...","${NotifyDLQ.QueueName}"],["...","${StreamFailuresQueue.QueueName}"]]}},
+          {"type":"metric","x":0,"y":25,"width":8,"height":6,"properties":{"title":"Solver","region":"${AWS::Region}","period":300,
+            "metrics":[["SecretSanta","SolverDurationMs","service","secret-santa","stage","${Stage}",{"stat":"p95","label":"duration p95 (ms)"}],[".","SolverUnknown",".",".",".",".",{"stat":"Sum","label":"UNKNOWN","yAxis":"right"}]]}},
+          {"type":"metric","x":8,"y":25,"width":8,"height":6,"properties":{"title":"Email (SES)","region":"${AWS::Region}","stat":"Sum","period":3600,
+            "metrics":[["SecretSanta","NotificationsSent","service","secret-santa","stage","${Stage}"],[".","EmailsFailed",".",".",".","."],[".","EmailsSkipped",".",".",".","."],[".","EmailsBounced",".",".",".","."],["AWS/SES","Reputation.BounceRate",{"stat":"Maximum","yAxis":"right"}],[".","Reputation.ComplaintRate",{"stat":"Maximum","yAxis":"right"}]]}},
+          {"type":"metric","x":16,"y":25,"width":8,"height":6,"properties":{"title":"Exchanges and draws","region":"${AWS::Region}","stat":"Sum","period":3600,
+            "metrics":[["SecretSanta","ExchangesCreated","service","secret-santa","stage","${Stage}"],[".","ParticipantsJoined",".",".",".","."],[".","Withdrawals",".",".",".","."],[".","DrawsCreated",".",".",".","."],[".","Redraws",".",".",".","."],[".","DrawsFinalized",".",".",".","."],[".","AccountsDeleted",".",".",".","."]]}},
+          {"type":"metric","x":0,"y":31,"width":12,"height":6,"properties":{"title":"Resolution","region":"${AWS::Region}","stat":"Sum","period":3600,
+            "metrics":[["SecretSanta","ResolutionRounds","service","secret-santa","stage","${Stage}"],[".","ProposalsAccepted",".",".",".","."],[".","ProposalsDeclined",".",".",".","."],[".","DrawsInfeasible",".",".",".","."],[".","ExchangesDismissed",".",".",".","."],[".","IncidentsReported",".",".",".","."]]}},
+          {"type":"alarm","x":12,"y":31,"width":12,"height":6,"properties":{"title":"Alarms","alarms":[
+            "${EngineDLQAlarm.Arn}","${NotifyDLQAlarm.Arn}","${StreamFailuresAlarm.Arn}","${Api5xxAlarm.Arn}","${EngineErrorsAlarm.Arn}","${SolverErrorsAlarm.Arn}",
+            "${SchedulerErrorsAlarm.Arn}","${EngineQueueAgeAlarm.Arn}","${StreamIteratorAgeAlarm.Arn}","${TableThrottlesAlarm.Arn}","${SolverUnknownAlarm.Arn}",
+            "${SesBounceRateAlarm.Arn}","${SesComplaintRateAlarm.Arn}"]}}
+        ]}
 
   # >>> ses-templates (generated by scripts/gen_ses_templates.py from santa/notify.py; do not edit)
   SesTemplateDrawReady:

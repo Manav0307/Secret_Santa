@@ -104,7 +104,7 @@ def bb(table, monkeypatch):
     from moto import mock_aws
 
     from santa import aws, config
-    from tests.backbone import GROUP, FakeSes, LocalSolver
+    from tests.backbone import GROUP, FakeCognito, FakeSes, LocalSolver
 
     with mock_aws():
         sqs = boto3.client("sqs", region_name="ap-southeast-2")
@@ -130,6 +130,9 @@ def bb(table, monkeypatch):
         monkeypatch.setattr(config, "EMAIL_REDIRECTS_JSON", "{}")
         monkeypatch.setattr(config, "SEND_INTERVAL_S", 0.0)
         aws.set_client("sesv2", ses)
+        cognito = FakeCognito()
+        aws.set_client("cognito-idp", cognito)
+        monkeypatch.setattr(config, "USER_POOL_ID", "ap-southeast-2_test")
         monkeypatch.setattr(config, "ENGINE_QUEUE_URL", engine_url)
         monkeypatch.setattr(config, "ENGINE_QUEUE_ARN", engine_arn)
         monkeypatch.setattr(config, "STREAM_FAILURES_QUEUE_URL", failures_url)
@@ -141,9 +144,9 @@ def bb(table, monkeypatch):
         try:
             yield SimpleNamespace(sqs=sqs, sch=sch, engine_url=engine_url, failures_url=failures_url,
                                   solver=solver, routed=set(), notify_url=notify_url, notify_dlq_url=notify_dlq_url,
-                                  ses=ses, routed_notifs=set())
+                                  ses=ses, routed_notifs=set(), cognito=cognito)
         finally:
-            for name in ("sqs", "scheduler", "lambda", "sesv2"):
+            for name in ("sqs", "scheduler", "lambda", "sesv2", "cognito-idp"):
                 aws.set_client(name, None)
 
 

@@ -10,7 +10,7 @@ from aws_lambda_powertools import Tracer
 from aws_lambda_powertools.logging import correlation_paths
 from pydantic import Field
 
-from santa import api, audit, auth, clock, config, db, events, ids, keys, profiles, views
+from santa import api, audit, auth, clock, config, db, ids, keys, membership, metrics, profiles, views
 from santa import state_machine as sm
 from santa.errors import (
     AlreadyMember,
@@ -27,6 +27,7 @@ from santa.models import StrictModel
 
 logger = get_logger()
 tracer = Tracer()
+metrics_ = metrics.get_metrics()
 app = api.create_app()
 
 _CODE_RE = re.compile(r"^[0-9A-Za-z]{22}$")
@@ -151,6 +152,7 @@ def join(code: str):
             db.put(audit.audit_item(exchange_id, "PARTICIPANT_JOINED", uid, {"participantId": pid})),
         ]
         db.transact(items)
+        metrics.count("ParticipantsJoined")
         logger.info("participant joined", extra={"exchangeId": exchange_id})
         return api.json_response({"exchangeId": exchange_id, "participantId": pid, "status": "joined"}, 201)
 
@@ -238,30 +240,14 @@ def withdraw(exchange_id: str):
     if prev not in views.COUNTED:
         raise InvalidPhase("You're not an active participant.")
 
-    now_iso = clock.now_iso()
-    part_set = "SET #status = :withdrawn, withdrawnAt = :now"
-    part_values = {":withdrawn": "withdrawn", ":now": now_iso, ":prev": prev}
-    if body.reason:
-        part_set += ", withdrawalReason = :reason"
-        part_values[":reason"] = body.reason
-    meta_adds = "joinedCount :m1, withdrawnCount :one" + (", activeCount :m1" if prev == "active" else "")
-    db.transact([
-        db.update(pk, keys.part_sk(pid), part_set, condition="#status = :prev", names={"#status": "status"},
-                  values=part_values, on_fail=VersionConflict("Your participation changed. Reload and try again.")),
-        db.update(pk, keys.META, f"ADD {meta_adds}",
-                  condition="#status = :reg AND registrationDeadline > :now", names={"#status": "status"},
-                  values={":one": 1, ":m1": -1, ":reg": sm.REGISTRATION, ":now": now_iso},
-                  on_fail=InvalidPhase("Registration is closed.")),
-        db.update(keys.user_pk(uid), keys.PROFILE, "ADD participatingActive :m1",
-                  condition="participatingActive > :zero", values={":m1": -1, ":zero": 0},
-                  on_fail=InvalidPhase()),
-        db.put(audit.audit_item(exchange_id, "PARTICIPANT_WITHDREW", uid, {"participantId": pid})),
-    ])
+    db.transact(membership.registration_withdrawal(exchange_id, uid, pid, prev, clock.now_iso(),
+                                                   reason=body.reason, actor=uid))
+    metrics.count("Withdrawals")
     logger.info("participant withdrew", extra={"exchangeId": exchange_id})
     return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn"}
 
 
-PLANNING_STATUSES = (sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING)
+PLANNING_STATUSES = membership.PLANNING_STATUSES
 
 
 def _withdraw_during_planning(exchange_id: str, uid: str, pid: str, meta: dict, body: WithdrawBody) -> dict:
@@ -276,43 +262,10 @@ def _withdraw_during_planning(exchange_id: str, uid: str, pid: str, meta: dict, 
         raise InvalidPhase("Assignments are being locked, so you can no longer withdraw.")
 
     now_iso = clock.now_iso()
-    part_set = "SET #status = :withdrawn, withdrawnAt = :now"
-    part_values = {":withdrawn": "withdrawn", ":now": now_iso, ":active": "active"}
-    if body.reason:
-        part_set += ", withdrawalReason = :reason"
-        part_values[":reason"] = body.reason
-    statuses = {f":st{i}": s for i, s in enumerate(PLANNING_STATUSES)}
-    db.transact([
-        db.update(pk, keys.part_sk(pid), part_set, condition="#status = :active", names={"#status": "status"},
-                  values=part_values, on_fail=VersionConflict("Your participation changed. Reload and try again.")),
-        db.update(pk, keys.META,
-                  "SET drawStale = :t, updatedAt = :now "
-                  "ADD activeCount :m1, joinedCount :m1, withdrawnCount :one, #version :one",
-                  condition=f"#status IN ({', '.join(statuses)}) AND planningDeadline > :now",
-                  names={"#status": "status", "#version": "version"},
-                  values={":t": True, ":now": now_iso, ":m1": -1, ":one": 1, **statuses},
-                  on_fail=InvalidPhase("Assignments are locked, so you can no longer withdraw.")),
-        db.update(keys.user_pk(uid), keys.PROFILE, "ADD participatingActive :m1",
-                  condition="participatingActive > :zero", values={":m1": -1, ":zero": 0},
-                  on_fail=InvalidPhase()),
-        db.put(audit.audit_item(exchange_id, "PARTICIPANT_WITHDREW", uid, {"participantId": pid,
-                                                                          "phase": "planning"})),
-        db.put(events.engine_event(exchange_id, "PARTICIPANT_WITHDREW", {"participantId": pid},
-                                   correlation_id=_correlation_id(), dedup_id=f"{exchange_id}-withdrew-{pid}")),
-    ])
-    # An open consent round no longer applies to the new participant set (design §3.3 step 4); the
-    # engine starts a new cycle. Best effort: if the engine closed the round meanwhile, nothing to do.
-    c, r = int(meta.get("activeCycle") or 0), int(meta.get("activeRound") or 0)
-    if c and r:
-        try:
-            db.table().update_item(Key={"PK": pk, "SK": keys.round_sk(c, r)},
-                                   UpdateExpression="SET #s = :sup, closedAt = :now",
-                                   ConditionExpression="#s = :open", ExpressionAttributeNames={"#s": "status"},
-                                   ExpressionAttributeValues={":sup": "superseded", ":open": "awaiting_consent",
-                                                              ":now": now_iso})
-        except Exception as exc:
-            if not db.is_conditional_failure(exc):
-                raise
+    db.transact(membership.planning_withdrawal(exchange_id, uid, pid, now_iso, reason=body.reason, actor=uid,
+                                               correlation_id=_correlation_id()))
+    membership.supersede_open_round(meta, now_iso)
+    metrics.count("Withdrawals")
     logger.info("participant withdrew during planning", extra={"exchangeId": exchange_id})
     return {"exchangeId": exchange_id, "participantId": pid, "status": "withdrawn",
             "message": "You've withdrawn. The draw is being updated for everyone else."}
@@ -325,6 +278,7 @@ def _correlation_id() -> str | None:
         return None
 
 
+@metrics_.log_metrics
 @logger.inject_lambda_context(correlation_id_path=correlation_paths.API_GATEWAY_HTTP)
 @tracer.capture_lambda_handler
 def handler(event, context):

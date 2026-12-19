@@ -3,6 +3,8 @@
 from aws_lambda_powertools import Metrics
 from aws_lambda_powertools.metrics import MetricUnit
 
+from santa import config
+
 NAMESPACE = "SecretSanta"
 _metrics: Metrics | None = None
 
@@ -11,6 +13,7 @@ def get_metrics() -> Metrics:
     global _metrics
     if _metrics is None:
         _metrics = Metrics(namespace=NAMESPACE)
+        _metrics.set_default_dimensions(stage=config.STAGE)  # dev and prod share the namespace
     return _metrics
 
 

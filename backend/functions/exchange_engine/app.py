@@ -13,12 +13,14 @@ Privacy: assignments are only written here (and read by fn-api-wishlist for the 
 participant). Solver input/output and assignments are never logged, only counts and timings.
 """
 
+import hashlib
 import json
 from datetime import timedelta
 
 from aws_lambda_powertools import Tracer
+from botocore.exceptions import ClientError
 
-from santa import audit, aws, clock, config, db, draws, keys, metrics, notify, resolution, schedules
+from santa import audit, aws, clock, config, db, draws, keys, membership, metrics, notify, resolution, schedules
 from santa import state_machine as sm
 from santa.errors import AlreadyExists, DrawInvalid, InvalidPhase, VersionConflict
 from santa.log import get_logger
@@ -31,10 +33,8 @@ COUNTED = ("joined", "active")
 PLANNING_STATUSES = (sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING)
 MAX_COMMIT_ATTEMPTS = 3
 
-# Implemented in later phases: acknowledged (never retried into the DLQ) until then.
-NOT_YET_IMPLEMENTED = {
-    "ACCOUNT_DELETION",  # Phase 7
-}
+DELETED_NAME = "Deleted user"
+TOMBSTONE_DAYS = 2  # a deleted account's profile tombstone outlives any token still in use (1 h)
 
 
 # ---------------------------------------------------------------- helpers
@@ -157,6 +157,10 @@ def solve(payload: dict) -> dict:
     ok = ("OPTIMAL", "INFEASIBLE", "UNKNOWN") if payload.get("mode") == "relax" else ("OPTIMAL", "INFEASIBLE")
     if resp.get("FunctionError") or body.get("status") not in ok:
         raise RuntimeError(f"solver failed: {resp.get('FunctionError') or body.get('error') or body.get('status')}")
+    # counts and status only: never the restrictions or the result's edges
+    logger.info("solver run", extra={"solverMode": payload.get("mode") or "assign",
+                                     "solverStatus": body.get("status"), "solveMs": body.get("solveMs"),
+                                     "participants": len(payload.get("participants", []))})
     return body
 
 
@@ -692,6 +696,176 @@ def on_terminated(meta: dict, msg: dict) -> None:
                        "notified": notified})
 
 
+# ---------------------------------------------------------------- PURGE_EXCHANGE (§5.4, Phase 7)
+def _all_items(pk: str, prefix: str = "") -> list[dict]:
+    out, start = [], None
+    while True:
+        page, start = db.query_prefix(pk, prefix, consistent=True, start_key=start)
+        out += page
+        if not start:
+            return out
+
+
+def on_purge(meta: dict, msg: dict) -> None:
+    """Delete everything an exchange left behind, 90 days after it ended. Safe to repeat."""
+    exchange_id = meta["exchangeId"]
+    if not sm.is_terminal(meta["status"]) or (meta.get("purgeAt") or "~") > clock.now_iso():
+        logger.info("purge: not due; ignored", extra={"status": meta["status"]})
+        return
+    pk = keys.ex_pk(exchange_id)
+    items = _all_items(pk)
+    assignment_keys = []
+    for part in (i for i in items if i["SK"].startswith("PART#")):
+        apk = keys.assign_pk(exchange_id, part["participantId"])
+        assignment_keys += [(apk, i["SK"]) for i in _all_items(apk)]
+    db.batch_write(deletes=assignment_keys)
+    if meta.get("inviteCode"):
+        try:
+            db.table().delete_item(Key={"PK": keys.invite_pk(meta["inviteCode"]), "SK": keys.INVITE},
+                                   ConditionExpression="exchangeId = :x",
+                                   ExpressionAttributeValues={":x": exchange_id})
+        except ClientError as exc:
+            if not db.is_conditional_failure(exc):
+                raise
+    db.batch_write(deletes=[(pk, i["SK"]) for i in items if i["SK"] != keys.META])
+    db.table().delete_item(Key={"PK": pk, "SK": keys.META})  # last: a retry can still find the work
+    logger.info("AUDIT_PURGED", extra={"terminalAt": meta.get("terminalAt"), "purgeAt": meta.get("purgeAt"),
+                                       "itemsDeleted": len(items), "assignmentItemsDeleted": len(assignment_keys)})
+
+
+# ---------------------------------------------------------------- ACCOUNT_DELETION (§3.1, Phase 7)
+def _anon(user_id: str) -> str:
+    return "sha256:" + hashlib.sha256(user_id.encode()).hexdigest()
+
+
+def _gsi1_all(user_id: str, prefix: str) -> list[dict]:
+    out, start = [], None
+    while True:
+        page, start = db.query_prefix(keys.user_pk(user_id), prefix, index="GSI1", start_key=start)
+        out += page
+        if not start:
+            return out
+
+
+def _ex_id(entry: dict) -> str:
+    return entry["GSI1SK"].rsplit("#", 1)[-1]
+
+
+def _delete_cognito_user(user_id: str) -> None:
+    try:
+        aws.client("cognito-idp").admin_delete_user(UserPoolId=config.USER_POOL_ID, Username=user_id)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "UserNotFoundException":
+            raise
+
+
+def _blockers(parts: list[dict], organized: list[dict], metas: dict) -> list[str]:
+    def meta_of(entry):
+        return metas.get((keys.ex_pk(_ex_id(entry)), keys.META))
+    out = [f"organizes {_ex_id(o)}" for o in organized if (m := meta_of(o)) and not sm.is_terminal(m["status"])]
+    out += [f"finalized {_ex_id(p)}" for p in parts
+            if (m := meta_of(p)) and m["status"] == sm.FINALIZED and p.get("status") == "active"]
+    return out
+
+
+def on_account_deletion(msg: dict) -> None:
+    """Withdraw from running exchanges, erase personal data, anonymize history, delete the login.
+
+    Every step is idempotent: a retry (or a duplicate message) finishes the job.
+    """
+    uid = msg.get("userId")
+    if not uid:
+        logger.error("ACCOUNT_DELETION without userId; dropped")
+        return
+    upk = keys.user_pk(uid)
+    profile = db.get(upk, keys.PROFILE, consistent=True)
+    if profile and profile.get("deletedAt"):
+        _delete_cognito_user(uid)  # data already gone; make sure the login is too
+        return
+    if not profile or not profile.get("deletionRequestedAt"):
+        logger.warning("account deletion was not requested; ignored")
+        return
+
+    parts, organized = _gsi1_all(uid, "PART#"), _gsi1_all(uid, "ORG#")
+    ex_ids = sorted({_ex_id(e) for e in parts + organized})
+    metas = db.batch_get([(keys.ex_pk(x), keys.META) for x in ex_ids]) if ex_ids else {}
+    if blockers := _blockers(parts, organized, metas):  # something changed since the request
+        db.table().update_item(Key={"PK": upk, "SK": keys.PROFILE}, UpdateExpression="REMOVE deletionRequestedAt")
+        logger.warning("account deletion blocked; request cleared", extra={"blockers": len(blockers)})
+        return
+
+    # 1. leave running exchanges through the normal withdrawal flow (planning -> redraw)
+    now, waiting = clock.now_iso(), 0
+    for part in parts:
+        meta = metas.get((keys.ex_pk(_ex_id(part)), keys.META))
+        if not meta or sm.is_terminal(meta["status"]) or part.get("status") not in COUNTED:
+            continue
+        x, pid = meta["exchangeId"], part["participantId"]
+        if meta["status"] == sm.REGISTRATION and meta["registrationDeadline"] > now:
+            ok = _try(membership.registration_withdrawal(x, uid, pid, part["status"], now))
+        elif meta["status"] in PLANNING_STATUSES and meta["planningDeadline"] > now and part["status"] == "active":
+            ok = _try(membership.planning_withdrawal(x, uid, pid, now, correlation_id=msg.get("correlationId")))
+            if ok:
+                membership.supersede_open_round(meta, now)
+        else:
+            ok = False  # between phases (a deadline is being processed): try again shortly
+        waiting += not ok
+    if waiting:
+        raise RuntimeError("an exchange is changing phase; account deletion will be retried")
+
+    # 2. personal data in exchanges, and anonymized history
+    for x in ex_ids:
+        pk = keys.ex_pk(x)
+        member = db.get(pk, keys.member_sk(uid), consistent=True)
+        pid = (member or {}).get("participantId") or next(
+            (p["participantId"] for p in parts if _ex_id(p) == x), None)
+        if pid:
+            db.table().delete_item(Key={"PK": pk, "SK": keys.wish_sk(pid)})
+            apk = keys.assign_pk(x, pid)
+            db.batch_write(deletes=[(apk, i["SK"]) for i in _all_items(apk, "PLAN#")])  # my gift ideas
+            ended = sm.is_terminal((metas.get((pk, keys.META)) or {"status": sm.CANCELLED})["status"])
+            anon = {"Key": {"PK": pk, "SK": keys.part_sk(pid)},
+                    "UpdateExpression": "SET displayName = :n, userId = :anon REMOVE GSI1PK, GSI1SK",
+                    "ConditionExpression": "attribute_exists(PK)",
+                    "ExpressionAttributeValues": {":n": DELETED_NAME, ":anon": _anon(uid)}}
+            if not ended:  # in a running exchange only once I'm no longer counted
+                anon["ConditionExpression"] += " AND NOT #s IN (:j, :a)"
+                anon["ExpressionAttributeNames"] = {"#s": "status"}
+                anon["ExpressionAttributeValues"].update({":j": "joined", ":a": "active"})
+            try:  # history keeps the row, not the person
+                db.table().update_item(**anon)
+            except ClientError as exc:
+                if not db.is_conditional_failure(exc):
+                    raise
+        if member:
+            db.table().delete_item(Key={"PK": pk, "SK": keys.member_sk(uid)})
+        for item in _all_items(pk, "AUDIT#"):
+            if item.get("actorUserId") == uid:
+                db.table().update_item(Key={"PK": pk, "SK": item["SK"]}, UpdateExpression="SET actorUserId = :a",
+                                       ExpressionAttributeValues={":a": _anon(uid)})
+        for item in _all_items(pk, "INC#"):
+            if item.get("reporterUserId") == uid:
+                db.table().update_item(Key={"PK": pk, "SK": item["SK"]},
+                                       UpdateExpression="SET reporterUserId = :a, reporterName = :n",
+                                       ExpressionAttributeValues={":a": _anon(uid), ":n": DELETED_NAME})
+        meta = metas.get((pk, keys.META))
+        if meta and meta.get("organizerId") == uid and sm.is_terminal(meta["status"]):
+            db.table().update_item(Key={"PK": pk, "SK": keys.META},
+                                   UpdateExpression="SET organizerId = :a, organizerName = :n REMOVE GSI1PK, GSI1SK",
+                                   ExpressionAttributeValues={":a": _anon(uid), ":n": DELETED_NAME})
+
+    # 3. my own partition: notifications, idempotency keys, events; the profile becomes a tombstone
+    own = [i for i in _all_items(upk) if i["SK"] != keys.PROFILE]
+    db.batch_write(deletes=[(upk, i["SK"]) for i in own])
+    db.table().put_item(Item={"PK": upk, "SK": keys.PROFILE, "type": "USER_DELETED", "deletedAt": now,
+                              "ttl": clock.ttl_in(days=TOMBSTONE_DAYS)})
+
+    # 4. the login itself
+    _delete_cognito_user(uid)
+    metrics.count("AccountsDeleted")
+    logger.info("account deleted", extra={"exchanges": len(ex_ids), "ownItemsDeleted": len(own)})
+
+
 # ---------------------------------------------------------------- dispatch
 HANDLERS = {
     "SCHEDULE_SYNC": on_schedule_sync,
@@ -706,6 +880,7 @@ HANDLERS = {
     "SOLVER_RETRY": on_solver_retry,
     "NOTIFY_ALL": on_notify_all,
     "REMINDER": on_reminder,
+    "PURGE_EXCHANGE": on_purge,
 }
 
 
@@ -714,8 +889,8 @@ def handle(msg: dict) -> None:
     exchange_id = msg.get("exchangeId")
     logger.append_keys(correlationId=msg.get("correlationId"), exchangeId=exchange_id, messageType=msg_type)
 
-    if msg_type in NOT_YET_IMPLEMENTED:
-        logger.info("message type not yet implemented; acknowledged")
+    if msg_type == "ACCOUNT_DELETION":  # user-scoped (FIFO group = userId)
+        on_account_deletion(msg)
         return
     if not exchange_id:
         logger.error("message without exchangeId; dropped")
@@ -731,7 +906,7 @@ def handle(msg: dict) -> None:
     if handler_fn is None:
         logger.error("unknown message type; dropped")
         return
-    if sm.is_terminal(meta["status"]) and msg_type != "SCHEDULE_SYNC":
+    if sm.is_terminal(meta["status"]) and msg_type not in ("SCHEDULE_SYNC", "PURGE_EXCHANGE"):
         logger.info("exchange is terminal; message ignored", extra={"status": meta["status"]})
         return
     handler_fn(meta, msg)

@@ -8,7 +8,22 @@ from aws_lambda_powertools import Tracer
 from aws_lambda_powertools.logging import correlation_paths
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
-from santa import api, audit, auth, clock, config, db, events, idempotency, ids, keys, pagination, profiles, views
+from santa import (
+    api,
+    audit,
+    auth,
+    clock,
+    config,
+    db,
+    events,
+    idempotency,
+    ids,
+    keys,
+    metrics,
+    pagination,
+    profiles,
+    views,
+)
 from santa import schedule as sched
 from santa import state_machine as sm
 from santa.errors import (
@@ -26,6 +41,7 @@ from santa.models import StrictModel
 
 logger = get_logger()
 tracer = Tracer()
+metrics_ = metrics.get_metrics()
 app = api.create_app()
 
 MAX_ROTATIONS_PER_DAY = 10
@@ -270,6 +286,7 @@ def create_exchange():
     if idem_key:
         items.append(idempotency.record_item(uid, idem_key, req_hash, 201, response))
     db.transact(items)
+    metrics.count("ExchangesCreated")
     logger.info("exchange created", extra={"exchangeId": exchange_id})
     return api.json_response(response, 201, _etag(1))
 
@@ -594,6 +611,7 @@ def get_audit(exchange_id: str):
     }
 
 
+@metrics_.log_metrics
 @logger.inject_lambda_context(correlation_id_path=correlation_paths.API_GATEWAY_HTTP)
 @tracer.capture_lambda_handler
 def handler(event, context):

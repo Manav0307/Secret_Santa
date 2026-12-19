@@ -48,6 +48,18 @@ class LocalSolver:
         return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(out).encode())}
 
 
+class FakeCognito:
+    """Stands in for cognito-idp: records AdminDeleteUser calls."""
+
+    def __init__(self):
+        self.deleted: list[str] = []
+
+    def admin_delete_user(self, UserPoolId, Username):  # noqa: N803 (boto3 signature)
+        if Username in self.deleted:
+            raise ClientError({"Error": {"Code": "UserNotFoundException", "Message": "gone"}}, "AdminDeleteUser")
+        self.deleted.append(Username)
+
+
 class FakeSes:
     """Stands in for the SES v2 client: records emails; `fail` holds error codes to raise next."""
 
@@ -178,3 +190,13 @@ def deliver(bb, user_ids, passes: int = 10) -> None:
 
 def notifications(user_id: str) -> list[dict]:
     return db.query_prefix(keys.user_pk(user_id), "NOTIF#", consistent=True)[0]
+
+
+# ---------------------------------------------------------------- user-scoped events (Phase 7)
+def route_user_events(bb, user_id: str) -> None:
+    """Route the user's own EVT# items (e.g. ACCOUNT_DELETION) and run the engine on them."""
+    new = [e for e in db.query_prefix(keys.user_pk(user_id), "EVT#", consistent=True)[0]
+           if (e["PK"], e["SK"]) not in bb.routed_notifs]
+    bb.routed_notifs.update((e["PK"], e["SK"]) for e in new)
+    ROUTER.handler({"Records": [stream_record(e, i) for i, e in enumerate(new)]}, FakeContext())
+    run_engine([m["Body"] for m in receive_all(bb, bb.engine_url)])
