@@ -53,5 +53,16 @@ export function cspPlugin(env: Record<string, string>): Plugin {
         },
       ]
     },
+    generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        const text = file.type === 'asset' && typeof file.source === 'string' ? file.source : ''
+        if (inlinedFont(text)) this.error(`${file.fileName} inlines a data: font, which the CSP blocks`)
+      }
+    },
   }
+}
+
+/** True when CSS embeds a font as a data: URL (blocked by font-src 'self'). */
+export function inlinedFont(css: string): boolean {
+  return /url\(\s*["']?data:(font\/|application\/(font|x-font))/i.test(css)
 }

@@ -7,7 +7,8 @@ export default defineConfig(({ mode }) => ({
   plugins: [react(), cspPlugin(loadEnv(mode, process.cwd(), 'VITE_'))],
   server: { port: 5173, strictPort: true },
   preview: { port: 5173, strictPort: true },
-  build: { sourcemap: false },
+  // Never inline assets as data: URLs: the CSP (font-src 'self') blocks inlined fonts.
+  build: { sourcemap: false, assetsInlineLimit: 0 },
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
