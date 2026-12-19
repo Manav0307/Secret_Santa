@@ -1,0 +1,98 @@
+/* Self-hosted fonts (no Google Fonts requests; keeps the CSP strict). */
+@import '@fontsource/crimson-pro/600.css';
+@import '@fontsource/crimson-pro/700.css';
+@import '@fontsource/lato/400.css';
+@import '@fontsource/lato/700.css';
+@import '@fontsource/spline-sans-mono/500.css';
+@import '@material-symbols/font-400/outlined.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply min-h-screen;
+  }
+}
+
+/* Icon box from the samples: stops layout shift while the icon font loads. */
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+@keyframes gentle-twinkle {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes snow-fall {
+  0% {
+    transform: translate3d(0, -12vh, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(var(--sway, 18px), 52vh, 0) rotate(180deg);
+  }
+  100% {
+    transform: translate3d(calc(var(--sway, 18px) * -0.5), 112vh, 0) rotate(360deg);
+  }
+}
+
+@keyframes gift-unwrap {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.twinkle-dot {
+  animation: gentle-twinkle 4s ease-in-out infinite;
+}
+.twinkle-dot-delay {
+  animation: gentle-twinkle 5s ease-in-out 1.5s infinite;
+}
+.snow-fall {
+  animation: snow-fall linear infinite;
+  will-change: transform;
+}
+.gift-unwrapped {
+  animation: gift-unwrap 320ms cubic-bezier(0.2, 0, 0, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gift-unwrapped,
+  .twinkle-dot,
+  .twinkle-dot-delay,
+  .snow-fall {
+    animation: none;
+  }
+  .snow-fall {
+    display: none;
+  }
+}
