@@ -1,8 +1,10 @@
 import react from '@vitejs/plugin-react'
+import { loadEnv } from 'vite'
 import { defineConfig } from 'vitest/config'
+import { cspPlugin } from './csp'
 
-export default defineConfig({
-  plugins: [react()],
+export default defineConfig(({ mode }) => ({
+  plugins: [react(), cspPlugin(loadEnv(mode, process.cwd(), 'VITE_'))],
   server: { port: 5173, strictPort: true },
   preview: { port: 5173, strictPort: true },
   build: { sourcemap: false },
@@ -18,4 +20,4 @@ export default defineConfig({
       VITE_STAGE: 'dev',
     },
   },
-})
+}))

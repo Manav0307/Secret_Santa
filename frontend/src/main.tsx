@@ -6,22 +6,30 @@ import { createQueryClient } from './api/queryClient'
 import { AppRoutes } from './App'
 import { AuthProvider } from './auth/AuthProvider'
 import { configureAmplify } from './auth/cognito'
+import { FramedNotice } from './components/layout/FramedNotice'
 import { ToastProvider } from './components/ui/ToastProvider'
+import { isFramed } from './lib/framing'
 import './styles/index.css'
 
-configureAmplify()
-const queryClient = createQueryClient()
+const root = createRoot(document.getElementById('root')!)
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AuthProvider>
-          <ToastProvider>
-            <AppRoutes />
-          </ToastProvider>
-        </AuthProvider>
-      </BrowserRouter>
-    </QueryClientProvider>
-  </StrictMode>,
-)
+if (isFramed()) {
+  // Clickjacking protection: never render the app (or touch the session) inside a frame.
+  root.render(<FramedNotice />)
+} else {
+  configureAmplify()
+  const queryClient = createQueryClient()
+  root.render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <AuthProvider>
+            <ToastProvider>
+              <AppRoutes />
+            </ToastProvider>
+          </AuthProvider>
+        </BrowserRouter>
+      </QueryClientProvider>
+    </StrictMode>,
+  )
+}

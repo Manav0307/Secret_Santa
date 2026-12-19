@@ -1,0 +1,7 @@
+// Amplify Gen 3 app config. Build settings (root directory, build command, output) stay in the
+// Amplify app settings; this file only adds what can't be set there.
+// Note: `aws amplifygen3 local init` / `local backend add` rewrite this file and drop spa_fallback.
+{
+  // Serve index.html (200) for client routes like /join/<code> and /exchanges/<id>.
+  "spa_fallback": "/index.html"
+}
