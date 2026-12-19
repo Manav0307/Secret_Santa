@@ -84,7 +84,11 @@ export interface MyExchange {
   participantId: string | null
   participationStatus: ParticipationStatus | null
   deadlines: Deadlines
+  /** `joined` counts everyone holding a spot (joined + active); `active` only the confirmed. */
   counts: { joined: number; active: number }
+  budget: Budget
+  /** Why a terminal exchange ended (e.g. CANCELLED_BY_ORGANIZER); null while it runs. */
+  terminalReason: string | null
 }
 
 export interface Notification {
@@ -239,6 +243,7 @@ export interface MembershipResult {
   exchangeId: string
   participantId: string
   status: ParticipationStatus
+  rejoined?: boolean
 }
 
 // ---------------------------------------------------------------- wishlist, assignment (§3.4)

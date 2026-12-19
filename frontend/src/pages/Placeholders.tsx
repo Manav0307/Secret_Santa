@@ -1,86 +1,124 @@
-import { Link, useParams } from 'react-router'
-import { useMe } from '../api/me'
-import { buttonClasses } from '../components/ui/styles'
-import { EmptyState } from '../components/ui/Feedback'
+import { useState } from 'react'
+import { Link, useLocation, useParams } from 'react-router'
+import { friendlyMessage } from '../api/errors'
+import { useExchange } from '../api/exchanges'
+import { Alert } from '../components/ui/Alert'
+import { StatusBadge } from '../components/ui/Badges'
+import { Button } from '../components/ui/Button'
+import { EmptyState, Skeleton } from '../components/ui/Feedback'
 import { Icon } from '../components/ui/Icon'
+import { useToast } from '../components/ui/toast'
+import { useViewerTimeZone } from '../features/viewerTimeZone'
+import { formatDateTime } from '../lib/format'
+import type { CreatedState } from './CreateExchangePage'
 
 /*
- * Temporary screens. Phase 8.2 replaces the dashboard, create and invite pages; phase 8.3 the
- * workspace. They already sit inside the real shell and routes.
+ * Temporary workspace. Phase 8.3 replaces it with the full exchange workspace (sample 5). For now it
+ * shows the exchange's name and status and, for the organizer, the invite link to share.
  */
+export function WorkspacePage() {
+  const { id = '' } = useParams()
+  const location = useLocation()
+  const created = (location.state as Partial<CreatedState> | null)?.created
+  const exchange = useExchange(id)
+  const timeZone = useViewerTimeZone()
 
-export function DashboardPage() {
-  const me = useMe()
-  const limits = me.data?.limits
   return (
     <>
-      <section className="relative flex flex-col justify-between gap-gutter-md overflow-hidden rounded-xl border-2 border-gold bg-light-secondary p-gutter-lg text-light-on-secondary shadow-lg sm:flex-row sm:items-end sm:p-gutter-xl">
-        <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-          <Icon name="park" className="absolute -bottom-6 -right-4 text-[132px] text-white/10" />
-          <Icon name="ac_unit" className="absolute right-1/4 top-4 text-[22px] text-gold-container/30" />
-        </div>
-        <div className="relative z-10 flex flex-col gap-gutter-xs">
-          <span className="inline-flex items-center gap-1.5 self-start rounded-full bg-gold px-gutter-md py-1 font-label text-label-sm font-bold uppercase tracking-wide text-on-gold shadow-sm">
-            <Icon name="park" className="text-[14px]" />
-            <span>Merry Christmas · Season {new Date().getFullYear()}</span>
-          </span>
-          <h1 className="mt-1 font-headline text-display-lg-mobile text-light-on-secondary lg:text-display-lg">
-            My Exchanges
-          </h1>
-          <p className="max-w-2xl font-body text-body-lg text-light-on-secondary/90">
-            Welcome{me.data ? `, ${me.data.displayName}` : ''}. Manage exchanges you organize and track your private
-            Secret Santa assignments.
-          </p>
-        </div>
-        <Link
-          to="/create"
-          className={`${buttonClasses('outline')} relative z-10 self-start border-2 border-gold font-bold text-light-secondary shadow-md hover:bg-gold-container sm:self-auto`}
-        >
-          <Icon name="add" className="text-[18px]" />
-          <span>Create Exchange</span>
-        </Link>
-      </section>
-      {limits ? (
-        <p className="font-body text-body-md tabular-nums text-light-on-primary-container">
-          Active limits:{' '}
-          <span className="font-bold text-light-on-primary">
-            {limits.organizedActive} / {limits.organizedMax}
-          </span>{' '}
-          organized ·{' '}
-          <span className="font-bold text-light-on-primary">
-            {limits.participatingActive} / {limits.participatingMax}
-          </span>{' '}
-          participating
-        </p>
+      <Link
+        to="/"
+        className="inline-flex items-center gap-1 self-start font-label text-label-lg text-gold-container hover:underline"
+      >
+        <Icon name="arrow_back" className="text-[18px]" />
+        <span>Back to My Exchanges</span>
+      </Link>
+
+      {created ? (
+        <Alert variant="success">
+          Exchange created. Share the invite link below with your group.
+          {created.warnings.length ? (
+            <ul className="mt-gutter-xs list-disc pl-gutter-md">
+              {created.warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          ) : null}
+        </Alert>
       ) : null}
-      <EmptyState icon="construction" title="Your exchanges will appear here">
-        The exchange list, notifications and profile settings are being built.
-      </EmptyState>
+
+      {exchange.isPending ? (
+        <Skeleton className="h-40 rounded-xl bg-light-surface-container-lowest/70" />
+      ) : exchange.isError ? (
+        <Alert variant="error">{friendlyMessage(exchange.error)}</Alert>
+      ) : (
+        <>
+          <header className="flex flex-col gap-gutter-sm">
+            <div className="flex flex-wrap items-center gap-gutter-sm">
+              <StatusBadge status={exchange.data.status} />
+              {exchange.data.organizerName ? (
+                <span className="font-body text-body-md text-light-on-primary-container">
+                  Organized by <strong className="text-light-on-primary">{exchange.data.organizerName}</strong>
+                </span>
+              ) : null}
+            </div>
+            <h1 className="break-words font-headline text-display-lg-mobile text-light-on-primary lg:text-display-lg">
+              {exchange.data.name}
+            </h1>
+            <p className="font-body text-body-md text-light-on-primary-container">
+              Registration closes {formatDateTime(exchange.data.deadlines.registration, timeZone)} · Gift exchange{' '}
+              {formatDateTime(exchange.data.deadlines.exchangeAt, timeZone)}
+            </p>
+          </header>
+          {exchange.data.inviteUrl ? <InviteLinkCard url={exchange.data.inviteUrl} highlight={Boolean(created)} /> : null}
+          <EmptyState icon="card_giftcard" title="The exchange workspace is coming next">
+            Wishlists, restrictions, participants and the draw will be managed here.
+          </EmptyState>
+        </>
+      )}
     </>
   )
 }
 
-export function CreateExchangePage() {
-  return (
-    <EmptyState icon="celebration" title="Create a new exchange">
-      The create-exchange form is being built.
-    </EmptyState>
-  )
-}
+function InviteLinkCard({ url, highlight }: { url: string; highlight: boolean }) {
+  const toast = useToast()
+  const [copied, setCopied] = useState(false)
 
-export function WorkspacePage() {
-  const { id } = useParams()
-  return (
-    <EmptyState icon="card_giftcard" title="Exchange workspace">
-      The workspace for exchange <span className="font-mono">{id}</span> is being built.
-    </EmptyState>
-  )
-}
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopied(true)
+      toast.show('Invite link copied.', 'success')
+    } catch {
+      toast.show('Copy failed. Select the link and copy it manually.', 'error')
+    }
+  }
 
-export function InvitePage() {
   return (
-    <EmptyState icon="mail" title="Your invitation">
-      Invitation previews and joining are being built.
-    </EmptyState>
+    <section
+      aria-labelledby="invite-title"
+      data-testid="invite-card"
+      className={`flex flex-col gap-gutter-sm rounded-md border-2 bg-light-surface-container-lowest p-gutter-lg shadow-sm ${
+        highlight ? 'border-gold ring-4 ring-gold/40' : 'border-light-outline-variant'
+      }`}
+    >
+      <h2 id="invite-title" className="font-headline text-headline-md text-light-on-surface">
+        Invite link
+      </h2>
+      <p className="font-body text-body-md text-light-on-surface-variant">
+        Anyone with this link can join until registration closes.
+      </p>
+      <div className="flex flex-col gap-gutter-sm sm:flex-row">
+        <input
+          readOnly
+          value={url}
+          aria-label="Invite link"
+          onFocus={(e) => e.currentTarget.select()}
+          className="w-full rounded border border-light-outline-variant bg-light-surface-container-low px-gutter-md py-gutter-sm font-mono text-mono-md text-light-on-surface"
+        />
+        <Button variant="secondary" icon={copied ? 'check' : 'content_copy'} onClick={() => void copy()}>
+          {copied ? 'Copied' : 'Copy link'}
+        </Button>
+      </div>
+    </section>
   )
 }

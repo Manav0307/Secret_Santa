@@ -35,6 +35,20 @@ def test_my_exchanges_lists_each_exchange_once(users):
     assert by_id[ex2["id"]]["role"] == "participant" and by_id[ex2["id"]]["participationStatus"] == "joined"
 
 
+def test_my_exchanges_include_budget_and_terminal_reason(users):
+    live = create_exchange(name="Live")
+    ended = create_exchange(name="Ended")
+    s, _, _ = EXCHANGES.call("POST", f"/exchanges/{ended['id']}/cancel", "org", {"reason": "Plans changed"})
+    assert s == 200
+    s, body, _ = ME.call("GET", "/me/exchanges", "org")
+    assert s == 200
+    by_id = {e["id"]: e for e in body["items"]}
+    assert by_id[live["id"]]["budget"] == {"min": 500, "max": 1000, "currency": "INR"}
+    assert by_id[live["id"]]["terminalReason"] is None
+    assert by_id[ended["id"]]["status"] == "CANCELLED"
+    assert by_id[ended["id"]]["terminalReason"] == "CANCELLED_BY_ORGANIZER"
+
+
 def test_my_exchanges_pagination(users):
     for i in range(3):
         create_exchange(organizerParticipates=False, name=f"Ex {i}")

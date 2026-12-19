@@ -4,6 +4,8 @@ import { useMe } from '../../api/me'
 import { useAuth } from '../../auth/context'
 import { cn } from '../../lib/cn'
 import { initials } from '../../lib/text'
+import { NotificationBell } from '../notifications/NotificationBell'
+import { ProfileModal } from '../profile/ProfileModal'
 import { Drawer } from '../ui/Drawer'
 import { Icon } from '../ui/Icon'
 import { Brand } from './Brand'
@@ -32,7 +34,10 @@ function mobileLinkClass({ isActive }: { isActive: boolean }) {
   )
 }
 
-function ProfileMenu({ name }: { name: string }) {
+const MENU_ITEM =
+  'flex w-full items-center gap-gutter-sm px-gutter-md py-gutter-sm text-left font-label text-label-lg hover:bg-light-surface-container-low'
+
+function ProfileMenu({ name, onSettings }: { name: string; onSettings: () => void }) {
   const { signOut } = useAuth()
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
@@ -76,9 +81,16 @@ function ProfileMenu({ name }: { name: string }) {
           <button
             type="button"
             role="menuitem"
-            onClick={() => void signOut()}
-            className="flex w-full items-center gap-gutter-sm px-gutter-md py-gutter-sm text-left font-label text-label-lg hover:bg-light-surface-container-low"
+            onClick={() => {
+              setOpen(false)
+              onSettings()
+            }}
+            className={MENU_ITEM}
           >
+            <Icon name="manage_accounts" className="text-[18px]" />
+            Profile &amp; settings
+          </button>
+          <button type="button" role="menuitem" onClick={() => void signOut()} className={MENU_ITEM}>
             <Icon name="logout" className="text-[18px]" />
             Sign out
           </button>
@@ -93,6 +105,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
   const me = useMe()
   const { signOut } = useAuth()
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const name = me.data?.displayName ?? ''
 
   return (
@@ -119,15 +132,8 @@ export function AppShell({ children }: { children?: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-gutter-sm">
-            {/* Notifications arrive in phase 8.2 (drawer + unread badge). */}
-            <button
-              type="button"
-              aria-label="Notifications"
-              className="relative inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/25 bg-light-primary-container/80 text-light-on-primary transition-colors duration-state-change hover:bg-light-primary-container"
-            >
-              <Icon name="notifications" className="text-[20px]" />
-            </button>
-            {name ? <ProfileMenu name={name} /> : null}
+            <NotificationBell />
+            {name ? <ProfileMenu name={name} onSettings={() => setSettingsOpen(true)} /> : null}
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
@@ -162,13 +168,25 @@ export function AppShell({ children }: { children?: ReactNode }) {
           ))}
           <button
             type="button"
+            onClick={() => {
+              setMobileOpen(false)
+              setSettingsOpen(true)
+            }}
+            className="mt-gutter-md rounded px-gutter-md py-gutter-sm text-left font-label text-label-lg text-light-on-surface hover:bg-light-surface-container-low"
+          >
+            Profile &amp; settings
+          </button>
+          <button
+            type="button"
             onClick={() => void signOut()}
-            className="mt-gutter-md rounded px-gutter-md py-gutter-sm text-left font-label text-label-lg text-light-error hover:bg-light-error-container/30"
+            className="rounded px-gutter-md py-gutter-sm text-left font-label text-label-lg text-light-error hover:bg-light-error-container/30"
           >
             Sign out
           </button>
         </nav>
       </Drawer>
+
+      {settingsOpen && me.data ? <ProfileModal me={me.data} onClose={() => setSettingsOpen(false)} /> : null}
     </div>
   )
 }

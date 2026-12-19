@@ -39,15 +39,18 @@ interface Options {
   path?: string
   auth?: AuthContextValue
   extraRoutes?: ReactNode
+  /** Pre-loads GET /me, as RequireAuth guarantees in the app. */
+  me?: Me
 }
 
 /** Renders `ui` at `route` inside the app's providers, with a fake auth context and API token. */
 export function renderWithProviders(ui: ReactElement, options: Options = {}) {
-  const { route = '/', path = '*', auth = fakeAuth(), extraRoutes } = options
+  const { route = '/', path = '*', auth = fakeAuth(), extraRoutes, me } = options
   setTokenProvider(async () => 'test-token')
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } },
   })
+  if (me) queryClient.setQueryData(['me'], me)
   const result = render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[route]}>

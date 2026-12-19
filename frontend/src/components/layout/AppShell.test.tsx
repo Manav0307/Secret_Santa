@@ -3,13 +3,16 @@ import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { Route } from 'react-router'
 import { describe, expect, it } from 'vitest'
-import { DashboardPage } from '../../pages/Placeholders'
+import { notificationPage } from '../../test/fixtures'
 import { ME, renderWithProviders } from '../../test/render'
 import { API, server } from '../../test/server'
 import { AppShell } from './AppShell'
 
 function renderShell(route = '/') {
-  server.use(http.get(`${API}/me`, () => HttpResponse.json(ME)))
+  server.use(
+    http.get(`${API}/me`, () => HttpResponse.json(ME)),
+    http.get(`${API}/me/notifications`, () => HttpResponse.json(notificationPage([]))),
+  )
   return renderWithProviders(<AppShell />, {
     route,
     path: '/',
@@ -42,6 +45,14 @@ describe('AppShell', () => {
     expect(auth.signOut).toHaveBeenCalledTimes(1)
   })
 
+  it('opens the profile settings from the profile menu', async () => {
+    renderShell()
+    await userEvent.click(await screen.findByRole('button', { name: /Manav Motiramani/ }))
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Profile & settings' }))
+    const dialog = screen.getByRole('dialog', { name: 'Profile & Timezone Settings' })
+    expect(within(dialog).getByLabelText('Display name')).toHaveValue('Manav Motiramani')
+  })
+
   it('opens the mobile navigation drawer', async () => {
     renderShell()
     await userEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }))
@@ -49,15 +60,5 @@ describe('AppShell', () => {
     expect(within(drawer).getByRole('link', { name: 'Create Exchange' })).toBeInTheDocument()
     await userEvent.keyboard('{Escape}')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-  })
-})
-
-describe('Dashboard placeholder', () => {
-  it('shows the live usage limits from GET /me', async () => {
-    server.use(http.get(`${API}/me`, () => HttpResponse.json(ME)))
-    renderWithProviders(<DashboardPage />)
-    expect(await screen.findByText('2 / 10')).toBeInTheDocument()
-    expect(screen.getByText('5 / 25')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'My Exchanges' })).toBeInTheDocument()
   })
 })

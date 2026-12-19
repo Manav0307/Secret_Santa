@@ -195,6 +195,8 @@ def my_exchanges():
             "participationStatus": part["status"] if part else None,
             "deadlines": views.deadlines(meta),
             "counts": {"joined": meta.get("joinedCount", 0), "active": meta.get("activeCount", 0)},
+            "budget": views.budget(meta),
+            "terminalReason": meta.get("terminalReason"),
         })
     return {"items": out, "nextCursor": pagination.encode(last)}
 
