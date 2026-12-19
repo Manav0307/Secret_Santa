@@ -104,18 +104,32 @@ def bb(table, monkeypatch):
     from moto import mock_aws
 
     from santa import aws, config
-    from tests.backbone import GROUP, LocalSolver
+    from tests.backbone import GROUP, FakeSes, LocalSolver
 
     with mock_aws():
         sqs = boto3.client("sqs", region_name="ap-southeast-2")
         engine_url = sqs.create_queue(QueueName="engine-test.fifo", Attributes={
             "FifoQueue": "true", "ContentBasedDeduplication": "true"})["QueueUrl"]
         failures_url = sqs.create_queue(QueueName="stream-failures-test")["QueueUrl"]
+        notify_dlq_url = sqs.create_queue(QueueName="notify-dlq-test")["QueueUrl"]
+        notify_dlq_arn = sqs.get_queue_attributes(QueueUrl=notify_dlq_url,
+                                                  AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        notify_url = sqs.create_queue(QueueName="notify-test", Attributes={  # visibility 0: retries are immediate
+            "VisibilityTimeout": "0",
+            "RedrivePolicy": json.dumps({"deadLetterTargetArn": notify_dlq_arn, "maxReceiveCount": "5"})})["QueueUrl"]
         engine_arn = sqs.get_queue_attributes(QueueUrl=engine_url,
                                               AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
         sch = boto3.client("scheduler", region_name="ap-southeast-2")
         sch.create_schedule_group(Name=GROUP)
         solver = LocalSolver()
+        ses = FakeSes()
+        monkeypatch.setattr(config, "NOTIFY_QUEUE_URL", notify_url)
+        monkeypatch.setattr(config, "SES_SENDER", "Secret Santa <sender@example.com>")
+        monkeypatch.setattr(config, "SES_CONFIG_SET", "santa-test")
+        monkeypatch.setattr(config, "EMAIL_SANDBOX", False)
+        monkeypatch.setattr(config, "EMAIL_REDIRECTS_JSON", "{}")
+        monkeypatch.setattr(config, "SEND_INTERVAL_S", 0.0)
+        aws.set_client("sesv2", ses)
         monkeypatch.setattr(config, "ENGINE_QUEUE_URL", engine_url)
         monkeypatch.setattr(config, "ENGINE_QUEUE_ARN", engine_arn)
         monkeypatch.setattr(config, "STREAM_FAILURES_QUEUE_URL", failures_url)
@@ -126,9 +140,10 @@ def bb(table, monkeypatch):
         aws.set_client("lambda", solver)
         try:
             yield SimpleNamespace(sqs=sqs, sch=sch, engine_url=engine_url, failures_url=failures_url,
-                                  solver=solver, routed=set())
+                                  solver=solver, routed=set(), notify_url=notify_url, notify_dlq_url=notify_dlq_url,
+                                  ses=ses, routed_notifs=set())
         finally:
-            for name in ("sqs", "scheduler", "lambda"):
+            for name in ("sqs", "scheduler", "lambda", "sesv2"):
                 aws.set_client(name, None)
 
 

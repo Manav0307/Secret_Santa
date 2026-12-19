@@ -23,6 +23,8 @@ EXPECTED = {
     "api-restrictions": {"dynamodb:GetItem": False},
     "api-draw": {"dynamodb:GetItem": False, "dynamodb:PutItem": False},
     "api-resolution": {"dynamodb:GetItem": False, "dynamodb:Query": False},
+    "api-incidents": {"dynamodb:GetItem": False, "dynamodb:Query": False},
+    "notifier": {"dynamodb:GetItem": False, "dynamodb:UpdateItem": False},
     "auth-sync": {"dynamodb:PutItem": False},          # its only table permission
     "stream-router": {"dynamodb:GetItem": False},
     "scheduler": {"dynamodb:GetItem": False, "dynamodb:PutItem": False, "dynamodb:DeleteItem": True},

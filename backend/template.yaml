@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
-  Secret Santa backend. Phases 1-5: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
+  Secret Santa backend. Phases 1-6: KMS key, DynamoDB table, Cognito, HTTP API with JWT auth,
   shared layer, auth sync, me, exchanges, membership, wishlist and restrictions APIs,
   event backbone (stream router, engine FIFO queue, exchange engine, schedules, sweep),
-  solver container, draw lifecycle and infeasibility resolution (consent rounds).
+  solver container, draw lifecycle, infeasibility resolution (consent rounds),
+  notifications (notify queue, SES emails, reminders) and incidents.
 
 Parameters:
   Stage:
@@ -25,9 +26,13 @@ Mappings:
     dev:
       FastSchedules: "true"           # minute-level phase minimums for testing (never in prod)
       CompletionDelayHours: "0.05"    # 3 minutes after exchangeAt
+      EmailSandbox: "true"            # SES sandbox: email only verified / redirected addresses
+      SendIntervalSeconds: "2"        # 1 email/s account limit, 2 notifier instances at most
     prod:
       FastSchedules: "false"
       CompletionDelayHours: "48"
+      EmailSandbox: "false"
+      SendIntervalSeconds: "0.2"
 
 Globals:
   Function:
@@ -390,6 +395,12 @@ Resources:
         MyExchanges:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /me/exchanges }
+        MyNotifications:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: /me/notifications }
+        MarkNotificationRead:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/me/notifications/{nid}/read" }
 
   ApiExchangesLogGroup:
     Type: AWS::Logs::LogGroup
@@ -580,6 +591,38 @@ Resources:
             Method: POST
             Path: "/exchanges/{id}/resolution/proposals/{pid}/respond"
 
+  ApiIncidentsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-api-incidents-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  ApiIncidentsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-api-incidents-${Stage}
+      Description: Emergencies reported after the draw is final (design 3.8). Never changes assignments.
+      CodeUri: functions/api_incidents/
+      Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
+      LoggingConfig:
+        LogGroup: !Ref ApiIncidentsLogGroup
+        LogFormat: JSON
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+      Events:
+        Report:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/exchanges/{id}/incidents" }
+        List:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/exchanges/{id}/incidents" }
+        Update:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: PATCH, Path: "/exchanges/{id}/incidents/{iid}" }
+
   ApiRestrictionsLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -705,7 +748,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub fn-stream-router-${Stage}
-      Description: Table stream (EVT# inserts only) -> engine FIFO queue (design 1, 2)
+      Description: Table stream (EVT# and NOTIF# inserts only) -> engine FIFO queue / notify queue (design 1, 2, 5.3)
       CodeUri: functions/stream_router/
       Handler: app.handler
       Runtime: python3.13
@@ -718,10 +761,12 @@ Resources:
       Environment:
         Variables:
           ENGINE_QUEUE_URL: !Ref EngineQueue
+          NOTIFY_QUEUE_URL: !Ref NotifyQueue
           STREAM_FAILURES_QUEUE_URL: !Ref StreamFailuresQueue
       Policies:
         - !Ref AssignmentFencePolicy
         - SQSSendMessagePolicy: { QueueName: !GetAtt EngineQueue.QueueName }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt NotifyQueue.QueueName }
         - SQSSendMessagePolicy: { QueueName: !GetAtt StreamFailuresQueue.QueueName }
       Events:
         TableStream:
@@ -741,8 +786,9 @@ Resources:
                 Destination: !GetAtt StreamFailuresQueue.Arn
             FilterCriteria:
               Filters:
-                # EVT# only (correction C8); NOTIF# is added in Phase 6. Checked by a test.
+                # EVT# and NOTIF# inserts only (correction C8): never assignments. Checked by a test.
                 - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"SK":{"S":[{"prefix":"EVT#"}]}}}}'
+                - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"SK":{"S":[{"prefix":"NOTIF#"}]}}}}'
 
   ExchangeEngineLogGroup:
     Type: AWS::Logs::LogGroup
@@ -841,6 +887,149 @@ Resources:
             Schedule: cron(0 3 * * ? *)
             Input: '{"job":"daily"}'
 
+  # ---------------------------------------------------------------- notifications (Phase 6)
+  NotifyDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub notify-dlq-${Stage}
+      MessageRetentionPeriod: 1209600   # 14 days
+      SqsManagedSseEnabled: true
+
+  NotifyQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub notify-${Stage}
+      VisibilityTimeout: 180            # 3x the notifier timeout
+      MessageRetentionPeriod: 345600    # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotifyDLQ.Arn
+        maxReceiveCount: 5
+
+  SesConfigurationSet:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Sub santa-${Stage}
+      SuppressionOptions:
+        SuppressedReasons: [BOUNCE, COMPLAINT]
+      SendingOptions:
+        SendingEnabled: true
+
+  SesEventsToCloudWatch:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref SesConfigurationSet
+      EventDestination:
+        Name: cloudwatch
+        Enabled: true
+        MatchingEventTypes: [send, delivery, bounce, complaint, reject, renderingFailure]
+        CloudWatchDestination:
+          DimensionConfigurations:
+            - DimensionName: kind
+              DimensionValueSource: messageTag
+              DefaultDimensionValue: none
+
+  SesBounceTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ses-bounces-${Stage}
+      DisplayName: Secret Santa SES bounces and complaints
+
+  SesBounceTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref SesBounceTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ses.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref SesBounceTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  SesEventsToSns:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    DependsOn: SesBounceTopicPolicy
+    Properties:
+      ConfigurationSetName: !Ref SesConfigurationSet
+      EventDestination:
+        Name: bounces
+        Enabled: true
+        MatchingEventTypes: [bounce, complaint]
+        SnsDestination:
+          TopicARN: !Ref SesBounceTopic
+
+  NotifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fn-notifier-${Stage}
+      RetentionInDays: !If [IsProd, 30, 14]
+
+  NotifierFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fn-notifier-${Stage}
+      Description: Notify queue -> SES templated emails; SES bounces -> profile (design 5.3, 11.1)
+      CodeUri: functions/notifier/
+      Handler: app.handler
+      Runtime: python3.13
+      Layers: [!Ref CommonLayer]
+      MemorySize: 256
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref NotifierLogGroup
+        LogFormat: JSON
+      Environment:
+        Variables:
+          SES_SENDER: !Sub "{{resolve:ssm:/secretsanta/${Stage}/ses-sender}}"
+          SES_CONFIG_SET: !Ref SesConfigurationSet
+          EMAIL_SANDBOX: !FindInMap [StageConfig, !Ref Stage, EmailSandbox]
+          SEND_INTERVAL_S: !FindInMap [StageConfig, !Ref Stage, SendIntervalSeconds]
+          EMAIL_REDIRECTS: !If [IsDev, "{{resolve:ssm:/secretsanta/dev/email-redirects}}", "{}"]
+      Policies:
+        - !Ref ApiTableAccessPolicy
+        - !Ref AssignmentFencePolicy
+        - Statement:
+            - Effect: Allow
+              Action: [ses:SendEmail, ses:SendTemplatedEmail]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+                - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${SesConfigurationSet}"
+                - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:template/santa-${Stage}-*"
+      Events:
+        NotifyQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotifyQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+        SesBounces:
+          Type: SNS
+          Properties:
+            Topic: !Ref SesBounceTopic
+
+  NotifyDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub santa-${Stage}-notify-dlq-not-empty
+      AlarmDescription: A notification email failed 5 times. Inspect notify-dlq and the notifier logs.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt NotifyDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
+
   EngineDLQAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -872,6 +1061,126 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref OpsAlertsTopic]
+
+  # >>> ses-templates (generated by scripts/gen_ses_templates.py from santa/notify.py; do not edit)
+  SesTemplateDrawReady:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-draw_ready
+        SubjectPart: "Your Secret Santa assignment is ready ({{exchangeName}})"
+        TextPart: "Your Secret Santa assignment is ready\n\nExchange: {{exchangeName}}\n\nOpen the app to see who you're buying for.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Your Secret Santa assignment is ready</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Open the app to see who you&#x27;re buying for.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateAssignmentChanged:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-assignment_changed
+        SubjectPart: "Your Secret Santa assignment changed ({{exchangeName}})"
+        TextPart: "Your Secret Santa assignment changed\n\nExchange: {{exchangeName}}\n\nSomeone left the exchange, so your assignment was updated. Open the app to see it.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Your Secret Santa assignment changed</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Someone left the exchange, so your assignment was updated. Open the app to see it.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateConsentRequested:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-consent_requested
+        SubjectPart: "Your answer is needed for the Secret Santa draw ({{exchangeName}})"
+        TextPart: "Your answer is needed for the draw\n\nExchange: {{exchangeName}}\n\nYour current restrictions are part of a set of constraints preventing a valid draw. Please review the proposed change and choose whether you agree.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Your answer is needed for the draw</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Your current restrictions are part of a set of constraints preventing a valid draw. Please review the proposed change and choose whether you agree.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateConsentReminder:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-consent_reminder
+        SubjectPart: "Reminder: your answer is needed for the draw ({{exchangeName}})"
+        TextPart: "Reminder: your answer is needed\n\nExchange: {{exchangeName}}\n\nYour answer is needed to complete the draw. Please respond by {{when}}.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Reminder: your answer is needed</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Your answer is needed to complete the draw. Please respond by {{when}}.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateRegistrationReminder:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-registration_reminder
+        SubjectPart: "Secret Santa registration closes soon ({{exchangeName}})"
+        TextPart: "Registration closes soon\n\nExchange: {{exchangeName}}\n\nRegistration closes {{when}}. Confirm your place and add your wishlist before then.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Registration closes soon</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Registration closes {{when}}. Confirm your place and add your wishlist before then.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateDrawReminder:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-draw_reminder
+        SubjectPart: "Start your Secret Santa draw ({{exchangeName}})"
+        TextPart: "Time to start the draw\n\nExchange: {{exchangeName}}\n\nStart the draw, or it will start automatically {{when}}.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Time to start the draw</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Start the draw, or it will start automatically {{when}}.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateFinalizeReminder:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-finalize_reminder
+        SubjectPart: "Secret Santa assignments lock soon ({{exchangeName}})"
+        TextPart: "Assignments lock soon\n\nExchange: {{exchangeName}}\n\nAssignments lock {{when}}. Withdraw before then if you can't take part.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Assignments lock soon</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Assignments lock {{when}}. Withdraw before then if you can&#x27;t take part.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateScheduleChanged:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-schedule_changed
+        SubjectPart: "Your Secret Santa exchange details changed ({{exchangeName}})"
+        TextPart: "The exchange details changed\n\nExchange: {{exchangeName}}\n\nThe organizer updated the dates or the budget. Open the app to see the details.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">The exchange details changed</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">The organizer updated the dates or the budget. Open the app to see the details.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateDrawFinalized:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-draw_finalized
+        SubjectPart: "Secret Santa assignments are final ({{exchangeName}})"
+        TextPart: "Assignments are final\n\nExchange: {{exchangeName}}\n\nThe draw is locked. You can now buy your gift.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Assignments are final</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">The draw is locked. You can now buy your gift.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateExchangeReminder:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-exchange_reminder
+        SubjectPart: "Your Secret Santa gift exchange is coming up ({{exchangeName}})"
+        TextPart: "Gift exchange coming up\n\nExchange: {{exchangeName}}\n\nThe gift exchange is {{when}}. Don't forget your gift!\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Gift exchange coming up</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">The gift exchange is {{when}}. Don&#x27;t forget your gift!</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateExchangeDismissed:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-exchange_dismissed
+        SubjectPart: "Secret Santa exchange dismissed: do not buy or send gifts ({{exchangeName}})"
+        TextPart: "Exchange dismissed\n\nExchange: {{exchangeName}}\n\nThis exchange ended without a valid draw. Do not buy or send gifts.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Exchange dismissed</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">This exchange ended without a valid draw. Do not buy or send gifts.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateExchangeCancelled:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-exchange_cancelled
+        SubjectPart: "Secret Santa exchange cancelled: do not buy or send gifts ({{exchangeName}})"
+        TextPart: "Exchange cancelled\n\nExchange: {{exchangeName}}\n\nThe organizer cancelled this exchange. Do not buy or send gifts.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">Exchange cancelled</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">The organizer cancelled this exchange. Do not buy or send gifts.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  SesTemplateIncidentReported:
+    Type: AWS::SES::Template
+    Properties:
+      Template:
+        TemplateName: !Sub santa-${Stage}-incident_reported
+        SubjectPart: "A Secret Santa participant reported an issue ({{exchangeName}})"
+        TextPart: "A participant reported an issue\n\nExchange: {{exchangeName}}\n\nOpen the app to review the report.\n\nOpen the app: {{appUrl}}\n\n--\nYou get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.\n"
+        HtmlPart: "<!DOCTYPE html><html><body style=\"margin:0;padding:24px;background:#f6f4f0;font-family:Arial,Helvetica,sans-serif;color:#1f2933\"><div style=\"max-width:520px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px\"><h1 style=\"font-size:20px;margin:0 0 8px\">A participant reported an issue</h1><p style=\"margin:0 0 20px;color:#52606d;font-size:14px\">{{exchangeName}}</p><p style=\"font-size:16px;line-height:1.5;margin:0 0 24px\">Open the app to review the report.</p><a href=\"{{appUrl}}\" style=\"display:inline-block;background:#b42318;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold\">Open the app</a><p style=\"font-size:12px;color:#7b8794;margin:28px 0 0\">You get this email because you take part in a Secret Santa exchange. You can turn emails off in your profile in the app.</p></div></body></html>"
+
+  # <<< ses-templates
 
   # ---------------------------------------------------------------- ops alerts
   OpsAlertsTopic:

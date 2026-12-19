@@ -78,7 +78,7 @@ def test_full_draw_gives_everyone_exactly_their_own_recipient(bb):
     # notifications: everyone told, nobody's recipient named
     for uid in users_of(ex["id"]):
         notes = db.query_prefix(keys.user_pk(uid), "NOTIF#")[0]
-        assert [n["kind"] for n in notes] == ["assignment_ready"]
+        assert [n["kind"] for n in notes] == ["draw_ready"]
         assert all(p not in json.dumps(notes, default=str) for p in users_of(ex["id"]).values())
     assert bb.solver.calls == 1
 

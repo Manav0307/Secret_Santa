@@ -1,8 +1,9 @@
-"""fn-stream-router: forwards outbox `EVT#` inserts from the table stream to the engine queue (design §1, §2).
+"""fn-stream-router: forwards outbox inserts from the table stream (design §1, §2, §5.3).
 
-The event source mapping filters to INSERTs whose SK starts with `EVT#` (correction C8), so no
-other item (and never an assignment) reaches this code. Each event becomes one FIFO message
-with MessageGroupId = exchangeId (or userId) and MessageDeduplicationId = dedupId.
+The event source mapping filters to INSERTs whose SK starts with `EVT#` or `NOTIF#` (correction
+C8), so no other item (and never an assignment) reaches this code.
+* `EVT#`   -> one engine FIFO message, MessageGroupId = exchangeId (or userId), dedup id = dedupId.
+* `NOTIF#` -> one notify-queue message carrying only the item's keys; fn-notifier reads the rest.
 
 A record that can never be delivered (malformed event) is parked in the stream-failures queue
 and acknowledged, so it can't block the records after it. A temporary failure (SQS error) is
@@ -46,7 +47,18 @@ def to_message(image: dict) -> tuple[dict, str, str]:
         body["exchangeId"] = item["exchangeId"]
     if item.get("userId"):
         body["userId"] = item["userId"]
+    if item.get("createdAt"):
+        body["createdAt"] = item["createdAt"]  # seeds idempotent notification fan-outs
     return body, group, dedup
+
+
+def notif_message(image: dict) -> dict:
+    """{"userId", "sk"} for one NOTIF# item, or raise Malformed. No titles or bodies on the queue."""
+    item = db.from_dynamo({k: _deser.deserialize(v) for k, v in image.items()})
+    pk, sk, user_id = str(item.get("PK", "")), str(item.get("SK", "")), item.get("userId")
+    if not (sk.startswith("NOTIF#") and isinstance(user_id, str) and pk == f"USER#{user_id}"):
+        raise Malformed("not a notification item")
+    return {"userId": user_id, "sk": sk}
 
 
 def park(record: dict, reason: str) -> None:
@@ -66,17 +78,26 @@ def handler(event, context):
     for record in event.get("Records", []):
         seq = record.get("dynamodb", {}).get("SequenceNumber")
         try:
+            is_notif = str(record.get("dynamodb", {}).get("Keys", {}).get("SK", {}).get("S", "")).startswith("NOTIF#")
             try:
-                body, group, dedup = to_message(record["dynamodb"]["NewImage"])
+                if is_notif:
+                    notif = notif_message(record["dynamodb"]["NewImage"])
+                else:
+                    body, group, dedup = to_message(record["dynamodb"]["NewImage"])
             except (Malformed, KeyError, TypeError, ValueError) as exc:
-                logger.error("malformed event parked in stream-failures", extra={"reason": str(exc)})
+                logger.error("malformed record parked in stream-failures", extra={"reason": str(exc)})
                 park(record, str(exc))
                 parked += 1
                 continue
-            aws.sqs().send_message(QueueUrl=config.ENGINE_QUEUE_URL, MessageBody=json.dumps(body),
-                                   MessageGroupId=group, MessageDeduplicationId=dedup)
-            logger.info("event forwarded", extra={"messageType": body["type"], "exchangeId": body.get("exchangeId"),
-                                                  "correlationId": body["correlationId"]})
+            if is_notif:
+                aws.sqs().send_message(QueueUrl=config.NOTIFY_QUEUE_URL, MessageBody=json.dumps(notif))
+                logger.info("notification forwarded")
+            else:
+                aws.sqs().send_message(QueueUrl=config.ENGINE_QUEUE_URL, MessageBody=json.dumps(body),
+                                       MessageGroupId=group, MessageDeduplicationId=dedup)
+                logger.info("event forwarded", extra={"messageType": body["type"],
+                                                      "exchangeId": body.get("exchangeId"),
+                                                      "correlationId": body["correlationId"]})
             forwarded += 1
         except Exception:
             logger.exception("forwarding failed; will retry from this record")

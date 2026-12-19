@@ -28,11 +28,16 @@ from tests.helpers import EXCHANGES, create_exchange, items, join, make_user, me
 ALL_KINDS = ["complete", "draw_autostart", "planning_close", "registration_close"]
 
 
+def deadline_kinds(bb, exchange_id: str) -> list[str]:
+    return [k for k in schedule_names(bb, exchange_id) if not k.startswith("remind-")]
+
+
 # ---------------------------------------------------------------- stream router
-def test_stream_filter_in_template_matches_evt_inserts_only():
+def test_stream_filter_in_template_matches_evt_and_notif_inserts_only():
     text = (BACKEND / "template.yaml").read_text(encoding="utf-8")
-    pattern = json.loads(re.search(r"Pattern: '(\{.*\})'", text).group(1))
-    assert pattern == {"eventName": ["INSERT"], "dynamodb": {"Keys": {"SK": {"S": [{"prefix": "EVT#"}]}}}}
+    patterns = [json.loads(m) for m in re.findall(r"Pattern: '(\{.*\})'", text)]
+    assert patterns == [{"eventName": ["INSERT"], "dynamodb": {"Keys": {"SK": {"S": [{"prefix": p}]}}}}
+                        for p in ("EVT#", "NOTIF#")]  # never ASSIGN#, never MODIFY
 
 
 def test_router_forwards_with_group_and_dedup_ids(bb):
@@ -70,7 +75,7 @@ def test_temporary_sqs_failure_is_reported_for_retry(bb, monkeypatch):
 # ---------------------------------------------------------------- SCHEDULE_SYNC
 def test_create_creates_registration_and_autostart_schedules(bb):
     ex = setup_exchange(bb, active=1)
-    assert schedule_names(bb, ex["id"]) == ALL_KINDS
+    assert deadline_kinds(bb, ex["id"]) == ALL_KINDS
     s = bb.sch.get_schedule(Name=f"ex-{ex['id']}-registration_close", GroupName="secret-santa-test")
     assert s["ScheduleExpression"] == "at(2026-12-06T10:00:00)"
     assert s["FlexibleTimeWindow"] == {"Mode": "OFF"}
@@ -98,7 +103,7 @@ def test_past_deadline_is_sent_immediately_instead_of_scheduled(bb):
     run_engine([json.dumps({"type": "SCHEDULE_SYNC", "exchangeId": ex["id"]})])
     msgs = receive_all(bb, bb.engine_url)
     assert [json.loads(m["Body"])["type"] for m in msgs] == ["REGISTRATION_DEADLINE"]
-    assert schedule_names(bb, ex["id"]) == ["complete", "draw_autostart", "planning_close"]
+    assert deadline_kinds(bb, ex["id"]) == ["complete", "draw_autostart", "planning_close"]
 
 
 # ---------------------------------------------------------------- REGISTRATION_DEADLINE (§9.8)
@@ -156,7 +161,7 @@ def test_draw_autostart_requests_the_draw_once(bb):
 
 def test_zero_hour_autostart_requests_the_draw_at_registration_close(bb):
     ex = setup_exchange(bb, active=3, drawAutoStartHours=0)
-    assert schedule_names(bb, ex["id"]) == ["complete", "planning_close", "registration_close"]
+    assert deadline_kinds(bb, ex["id"]) == ["complete", "planning_close", "registration_close"]
     at("2026-12-06T10:00:00Z")
     fire(bb, ex["id"], "registration_close")
     m = meta(ex["id"])

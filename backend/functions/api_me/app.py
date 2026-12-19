@@ -1,9 +1,11 @@
 """fn-api-me: health check, my profile and my exchanges (design §3.1).
 
-Routes: GET /health, GET /me, PATCH /me (with display-name propagation), GET /me/exchanges.
-Later phases add notifications (Phase 6) and DELETE /me (Phase 7).
+Routes: GET /health, GET /me, PATCH /me (with display-name propagation), GET /me/exchanges,
+GET /me/notifications, POST /me/notifications/{notificationId}/read. DELETE /me arrives in Phase 7.
 """
 
+import base64
+import binascii
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from aws_lambda_powertools import Tracer
@@ -13,7 +15,7 @@ from pydantic import Field, field_validator, model_validator
 
 from santa import api, auth, clock, config, db, keys, pagination, profiles, views
 from santa import state_machine as sm
-from santa.errors import ValidationError
+from santa.errors import NotFound, ValidationError
 from santa.log import get_logger
 from santa.models import StrictModel
 
@@ -195,6 +197,72 @@ def my_exchanges():
             "counts": {"joined": meta.get("joinedCount", 0), "active": meta.get("activeCount", 0)},
         })
     return {"items": out, "nextCursor": pagination.encode(last)}
+
+
+# ---------------------------------------------------------------- notifications (§3.1)
+PAGE_SIZE, UNREAD_WINDOW = 20, 50
+
+
+def _notification_id(sk: str) -> str:
+    """Opaque id for NOTIF#<created>#<id>: always resolved inside the caller's own partition."""
+    return base64.urlsafe_b64encode(sk.removeprefix("NOTIF#").encode()).rstrip(b"=").decode()
+
+
+def _notification_sk(token: str) -> str:
+    try:
+        created, notif_id = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode().split("#")
+        return keys.notif_sk(created, notif_id)
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        raise NotFound("Notification not found.") from None
+
+
+def _notification_view(item: dict) -> dict:
+    return {
+        "notificationId": _notification_id(item["SK"]),
+        "kind": item["kind"],
+        "title": item["title"],
+        "body": item["body"],
+        "exchangeId": item.get("exchangeId"),
+        "createdAt": item["createdAt"],
+        "read": bool(item.get("readAt")),
+    }
+
+
+@app.get("/me/notifications")
+def my_notifications():
+    """Newest first, 20 per page. The first page also counts unread items among the latest 50
+    in the same single query (`unreadCountCapped` = show "50+")."""
+    uid = _uid()
+    pk = keys.user_pk(uid)
+    cursor = api.query_param(app, "cursor")
+    if cursor:
+        start = pagination.decode(cursor, {"PK": pk})
+        page, last = db.query_prefix(pk, "NOTIF#", limit=PAGE_SIZE, forward=False, start_key=start)
+        return {"items": [_notification_view(i) for i in page], "nextCursor": pagination.encode(last),
+                "unreadCount": None, "unreadCountCapped": None}
+    window, last = db.query_prefix(pk, "NOTIF#", limit=UNREAD_WINDOW, forward=False)
+    page = window[:PAGE_SIZE]
+    more = len(window) > PAGE_SIZE or bool(last)
+    next_key = {"PK": page[-1]["PK"], "SK": page[-1]["SK"]} if page and more else None
+    unread = sum(1 for i in window if not i.get("readAt"))
+    return {"items": [_notification_view(i) for i in page], "nextCursor": pagination.encode(next_key),
+            "unreadCount": unread, "unreadCountCapped": unread == UNREAD_WINDOW and bool(last)}
+
+
+@app.post("/me/notifications/<notification_id>/read")
+def mark_read(notification_id: str):
+    uid = _uid()
+    pk, sk = keys.user_pk(uid), _notification_sk(notification_id)
+    try:
+        db.table().update_item(Key={"PK": pk, "SK": sk}, UpdateExpression="SET readAt = :now",
+                               ConditionExpression="attribute_exists(PK) AND attribute_not_exists(readAt)",
+                               ExpressionAttributeValues={":now": clock.now_iso()})
+    except ClientError as exc:
+        if not db.is_conditional_failure(exc):
+            raise
+        if not db.get(pk, sk, consistent=True):
+            raise NotFound("Notification not found.") from None
+    return {"notificationId": notification_id, "read": True}
 
 
 @logger.inject_lambda_context(correlation_id_path=correlation_paths.API_GATEWAY_HTTP)

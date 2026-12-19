@@ -326,3 +326,20 @@ def test_summary_is_aggregate_only_and_proposals_are_owner_only(bb):
     assert respond(ex["id"], "org", prop["proposalId"], "MAYBE")[0] == 400
     assert meta(ex["id"])["status"] == sm.RESOLUTION_PENDING
     assert [p["status"] for p in items(ex["id"], "PROP#")] == ["pending"]
+
+
+# ---------------------------------------------------------------- consent reminder (Phase 6)
+def test_consent_reminder_fires_halfway_and_only_while_an_answer_is_pending(bb):
+    ex = blocked(bb)
+    request_draw(bb, ex)
+    kind = schedules.consent_reminder_kind(1, 1)
+    sched = bb.sch.get_schedule(Name=schedules.name(ex["id"], kind), GroupName=GROUP)
+    assert sched["ScheduleExpression"] == "at(2026-12-06T22:00:00)"  # halfway through the 24 h window
+    at("2026-12-06T22:00:00Z")
+    fire(bb, ex["id"], kind)
+    assert notif_kinds("org").count("consent_reminder") == 1
+    assert "consent_reminder" not in notif_kinds("a0")
+    [prop] = my_props(ex["id"], "org")
+    respond(ex["id"], "org", prop["proposalId"], "DECLINE")
+    pump(bb, ex["id"])
+    assert kind not in schedule_names(bb, ex["id"])  # closed round: its reminder is gone

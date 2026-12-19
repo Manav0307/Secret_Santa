@@ -37,6 +37,22 @@ SOLVER_TIME_LIMIT_S = 20        # first attempt
 SOLVER_RETRY_TIME_LIMIT_S = 50  # after a timeout (fn-solver has 60 s)
 SOLVER_RETRY_DELAY_MINUTES = 2
 
+# Reminders (Phase 6, design §5.4): hours before the deadline they point at. dev is scaled down
+# with the other dev minimums (2 min registration / planning, 3 min purchase).
+REMINDER_OFFSET_HOURS = (
+    {"registration": 1 / 60, "draw": 1 / 60, "finalize": 1 / 60, "exchange": 2 / 60} if FAST_SCHEDULES
+    else {"registration": 24.0, "draw": 6.0, "finalize": 24.0, "exchange": 48.0})
+
+# Notifications (Phase 6, design §5.3, §11.1)
+NOTIFY_QUEUE_URL = os.environ.get("NOTIFY_QUEUE_URL", "")
+SES_SENDER = os.environ.get("SES_SENDER", "")
+SES_CONFIG_SET = os.environ.get("SES_CONFIG_SET", f"santa-{STAGE}")
+# SES sandbox: only verified addresses receive mail. dev redirects chosen test users to a verified
+# inbox (EMAIL_REDIRECTS, JSON {"from@x": "to@y"}, kept in SSM) and skips every other address.
+EMAIL_SANDBOX = os.environ.get("EMAIL_SANDBOX", "false").lower() == "true"
+EMAIL_REDIRECTS_JSON = os.environ.get("EMAIL_REDIRECTS", "{}")
+SEND_INTERVAL_S = float(os.environ.get("SEND_INTERVAL_S", "0"))  # per notifier instance (SES rate limit)
+
 # Days after a terminal state before an exchange is purged (design §5.4)
 PURGE_AFTER_DAYS = int(os.environ.get("PURGE_AFTER_DAYS", "90"))
 

@@ -18,7 +18,7 @@ from datetime import timedelta
 
 from aws_lambda_powertools import Tracer
 
-from santa import audit, aws, clock, config, db, draws, events, keys, metrics, resolution, schedules
+from santa import audit, aws, clock, config, db, draws, keys, metrics, notify, resolution, schedules
 from santa import state_machine as sm
 from santa.errors import AlreadyExists, DrawInvalid, InvalidPhase, VersionConflict
 from santa.log import get_logger
@@ -33,8 +33,7 @@ MAX_COMMIT_ATTEMPTS = 3
 
 # Implemented in later phases: acknowledged (never retried into the DLQ) until then.
 NOT_YET_IMPLEMENTED = {
-    "NOTIFY_ALL", "REMINDER",  # Phase 6
-    "ACCOUNT_DELETION",        # Phase 7
+    "ACCOUNT_DELETION",  # Phase 7
 }
 
 
@@ -82,9 +81,8 @@ def _meta_update(meta: dict, sets: dict) -> dict:
                      condition="#v = :ver", names=names, values=values, on_fail=VersionConflict())
 
 
-def _notify_users(exchange_id: str, user_ids, kind: str, title: str, body: str) -> None:
-    db.batch_write(puts=[events.notification(u, kind, title, body, exchange_id=exchange_id,
-                                             data={"exchangeId": exchange_id}) for u in user_ids])
+def _user_ids(exchange_id: str, statuses=("active",)) -> list[str]:
+    return [p["userId"] for p in _participants(exchange_id) if p.get("status") in statuses]
 
 
 # ---------------------------------------------------------------- SCHEDULE_SYNC (§5.4)
@@ -170,13 +168,10 @@ def _previous_mapping(exchange_id: str, draw: dict | None) -> dict[str, str]:
     return {item["PK"].rsplit("#", 1)[1]: item["recipientPid"] for item in found.values()}
 
 
-def _notify_givers(exchange_id: str, parts_by_pid: dict, givers: list[str], redraw: bool) -> None:
-    kind = "assignment_changed" if redraw else "assignment_ready"
-    title = "Your Secret Santa assignment changed" if redraw else "Your Secret Santa assignment is ready"
-    body = "Open the app to see who you're buying for."  # never names the recipient (design §5.3)
-    db.batch_write(puts=[events.notification(parts_by_pid[g]["userId"], kind, title, body, exchange_id=exchange_id,
-                                             data={"exchangeId": exchange_id})
-                         for g in givers])
+def _notify_givers(meta: dict, parts_by_pid: dict, givers: list[str], redraw: bool, version: int) -> None:
+    """Never names the recipient (design §5.3). Seeded per draw version: a retry doesn't notify twice."""
+    notify.send([parts_by_pid[g]["userId"] for g in givers], "assignment_changed" if redraw else "draw_ready",
+                meta, seed=f"{meta['exchangeId']}-draw-{version}", created_at=clock.now_iso())
 
 
 def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
@@ -251,7 +246,7 @@ def run_draw(meta: dict, msg: dict, *, mode: str) -> str:
             continue
         if meta["status"] == sm.RESOLUTION_PENDING or int(meta.get("activeCycle") or 0):
             _end_cycle(meta, "superseded")  # a valid draw exists: the resolution cycle is over
-        _notify_givers(exchange_id, parts_by_pid, changed if cur else pids, redraw=bool(cur))
+        _notify_givers(meta, parts_by_pid, changed if cur else pids, redraw=bool(cur), version=nxt)
         metrics.count("Redraws" if cur else "DrawsCreated")
         logger.info("draw committed", extra={"drawVersion": nxt, "participants": len(pids),
                                              "changed": len(changed), "mode": mode})
@@ -282,6 +277,7 @@ def _supersede_open_round(meta: dict) -> None:
             _try([db.update(pk, prop["SK"], "SET #s = :sup", condition="#s = :pending", names={"#s": "status"},
                             values={":sup": "superseded", ":pending": "pending"})])
     schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+    schedules.delete(exchange_id, schedules.consent_reminder_kind(c, r))
 
 
 def _end_cycle(meta: dict, status: str) -> None:
@@ -317,8 +313,8 @@ def _ensure_cycle(meta: dict, pids: list[str]) -> tuple[dict, int]:
     return _meta(exchange_id), new
 
 
-def _organizer_notice(meta: dict, kind: str, title: str, body: str) -> None:
-    _notify_users(meta["exchangeId"], [meta["organizerId"]], kind, title, body)
+def _organizer_notice(meta: dict, kind: str) -> None:
+    notify.send([meta["organizerId"]], kind, meta)
 
 
 def start_resolution_round(meta: dict, msg: dict, *, time_limit: int, retry: bool = False,
@@ -360,9 +356,7 @@ def start_resolution_round(meta: dict, msg: dict, *, time_limit: int, retry: boo
             schedules.upsert(exchange_id, schedules.SOLVER_RETRY, at)
             logger.warning("solver timed out: retry scheduled", extra={"at": at})
         else:
-            _organizer_notice(meta, "draw_undetermined", "The draw needs more time",
-                              "We couldn't yet work out whether a valid draw is possible. The planning deadline "
-                              "still applies.")
+            _organizer_notice(meta, "draw_undetermined")
             logger.warning("solver timed out twice: organizer told; the planning deadline still applies")
         return "UNKNOWN"
 
@@ -378,9 +372,7 @@ def start_resolution_round(meta: dict, msg: dict, *, time_limit: int, retry: boo
     if expires is None:
         db.transact([_meta_update(meta, {"lastSolverResult": "OPTIMAL"}),
                      db.put(audit.audit_item(exchange_id, "RESOLUTION_OUT_OF_TIME", None, {"cycle": c}))])
-        _organizer_notice(meta, "resolution_out_of_time", "The draw can't be completed in time",
-                          "There isn't enough time before the planning deadline to ask for the changes a valid "
-                          "draw needs. The exchange will be dismissed at the deadline.")
+        _organizer_notice(meta, "resolution_out_of_time")
         logger.warning("not enough time for a consent round before the planning deadline")
         return "OUT_OF_TIME"
 
@@ -415,8 +407,12 @@ def start_resolution_round(meta: dict, msg: dict, *, time_limit: int, retry: boo
     db.transact(items)
     schedules.upsert(exchange_id, schedules.round_expire_kind(c, rnd), expires)
     owners_users = {p["participantId"]: p["userId"] for p in parts}
-    _notify_users(exchange_id, [owners_users[o] for o in sorted(pending_owners)], "consent_requested",
-                  "Your answer is needed for the draw", resolution.NEUTRAL_MESSAGE)
+    if pending_owners:  # remind halfway through the consent window (design §5.4)
+        start = clock.parse(now)
+        schedules.upsert(exchange_id, schedules.consent_reminder_kind(c, rnd),
+                         clock.iso(start + (clock.parse(expires) - start) / 2))
+    notify.send([owners_users[o] for o in sorted(pending_owners)], "consent_requested", meta,
+                seed=f"{exchange_id}-consent-{c}-{rnd}", created_at=now)
     metrics.count("ResolutionRounds")
     logger.info("consent round started", extra={"cycle": c, "round": rnd, "proposals": len(props),
                                                  "optimalSolutions": len(candidates)})
@@ -469,6 +465,7 @@ def evaluate_round(meta: dict, msg: dict) -> str:
         if not _try(items):
             return "SKIPPED"
         schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+        schedules.delete(exchange_id, schedules.consent_reminder_kind(c, r))
         logger.info("consent round closed", extra={"cycle": c, "round": r, "outcome": outcome})
         return start_resolution_round(_meta(exchange_id), msg, time_limit=config.SOLVER_TIME_LIMIT_S)
 
@@ -491,6 +488,7 @@ def evaluate_round(meta: dict, msg: dict) -> str:
     if not _try(items):
         return "SKIPPED"
     schedules.delete(exchange_id, schedules.round_expire_kind(c, r))
+    schedules.delete(exchange_id, schedules.consent_reminder_kind(c, r))
     logger.info("consent round approved: drawing", extra={"cycle": c, "round": r, "relaxed": len(accepted)})
     return run_draw(_meta(exchange_id), msg, mode="initial")  # random among valid matchings of the relaxed graph
 
@@ -565,6 +563,74 @@ def on_complete_deadline(meta: dict, msg: dict) -> None:
     logger.info("exchange completed automatically", extra={"applied": ok})
 
 
+# ---------------------------------------------------------------- NOTIFY_ALL (§5.3, Phase 6 §6.4)
+def on_notify_all(meta: dict, msg: dict) -> None:
+    """Fan out a many-recipient notification. Seeded by the event, so a redelivery adds nothing."""
+    exchange_id, kind = meta["exchangeId"], (msg.get("payload") or {}).get("kind")
+    if kind == "draw_finalized":
+        recipients = _user_ids(exchange_id)                        # all active participants
+    elif kind == "schedule_changed":                               # all members, not the organizer who changed it
+        recipients = [u for u in _user_ids(exchange_id, COUNTED) if u != meta["organizerId"]]
+    else:
+        logger.error("NOTIFY_ALL with an unknown kind; dropped", extra={"kind": kind})
+        return
+    n = notify.send(recipients, kind, meta, seed=msg.get("dedupId") or f"{exchange_id}-{kind}",
+                    created_at=msg.get("createdAt") or clock.now_iso())
+    logger.info("notifications fanned out", extra={"kind": kind, "written": n})
+
+
+# ---------------------------------------------------------------- REMINDER (§5.4)
+def _registration_laggards(exchange_id: str) -> list[str]:
+    """Members still joined (not confirmed), or confirmed with an empty wishlist."""
+    wishes = {w["SK"].removeprefix("WISH#"): w for w in resolution.query_all(exchange_id, "WISH#")}
+    out = []
+    for p in _participants(exchange_id):
+        wish = wishes.get(p["participantId"]) or {}
+        empty = not (wish.get("note") or wish.get("items"))
+        if p.get("status") == "joined" or (p.get("status") == "active" and empty):
+            out.append(p["userId"])
+    return out
+
+
+def on_reminder(meta: dict, msg: dict) -> None:
+    """Re-check the state when it fires: send nothing if the reminder no longer applies."""
+    exchange_id, kind, now = meta["exchangeId"], msg.get("kind") or "", clock.now_iso()
+    status, recipients, when, notif_kind = meta["status"], [], None, None
+    if kind == schedules.REMIND_REGISTRATION:
+        if status == sm.REGISTRATION and meta["registrationDeadline"] > now:
+            recipients, when, notif_kind = (_registration_laggards(exchange_id), meta["registrationDeadline"],
+                                            "registration_reminder")
+    elif kind == schedules.REMIND_DRAW:
+        auto = meta.get("drawAutoStartAt")
+        if status in (sm.REGISTRATION, sm.PLANNING) and not meta.get("drawRequestedAt") and auto and auto > now:
+            recipients, when, notif_kind = [meta["organizerId"]], auto, "draw_reminder"
+    elif kind == schedules.REMIND_FINALIZE:
+        if status in PLANNING_STATUSES and meta["planningDeadline"] > now:
+            recipients, when, notif_kind = _user_ids(exchange_id), meta["planningDeadline"], "finalize_reminder"
+    elif kind == schedules.REMIND_EXCHANGE:
+        if status == sm.FINALIZED and meta["exchangeAt"] > now:
+            recipients, when, notif_kind = _user_ids(exchange_id), meta["exchangeAt"], "exchange_reminder"
+    elif kind.startswith("remind-consent-"):
+        c, r = (int(x) for x in kind.removeprefix("remind-consent-").split("-"))
+        rnd = resolution.round_item(exchange_id, c, r)
+        if (status == sm.RESOLUTION_PENDING and int(meta.get("activeCycle") or 0) == c
+                and int(meta.get("activeRound") or 0) == r and rnd and rnd["status"] == resolution.OPEN
+                and rnd["expiresAt"] > now):
+            owners = {p["ownerPid"] for p in resolution.proposals(exchange_id, c, r) if p["status"] == "pending"}
+            users = {p["participantId"]: p["userId"] for p in _participants(exchange_id)}
+            recipients, when, notif_kind = [users[o] for o in owners if o in users], rnd["expiresAt"], \
+                "consent_reminder"
+    else:
+        logger.error("unknown reminder kind; dropped", extra={"kind": kind})
+        return
+    if not (notif_kind and recipients):
+        logger.info("reminder no longer applies", extra={"kind": kind, "status": status})
+        return
+    n = notify.send(recipients, notif_kind, meta, when=when, seed=f"{exchange_id}-{kind}-{when}",
+                    created_at=msg.get("deadline") or now)
+    logger.info("reminder sent", extra={"kind": kind, "written": n})
+
+
 # ---------------------------------------------------------------- EXCHANGE_TERMINATED (§3.2, §4)
 def _release_participant(exchange_id: str, part: dict) -> bool:
     pk = keys.ex_pk(exchange_id)
@@ -608,6 +674,13 @@ def on_terminated(meta: dict, msg: dict) -> None:
                       condition="organizedActive > :zero", values={":m1": -1, ":zero": 0}),
         ])
 
+    notified = 0
+    if meta["status"] in (sm.DISMISSED, sm.CANCELLED):  # "Do not buy or send gifts" (§3.2)
+        kind = "exchange_dismissed" if meta["status"] == sm.DISMISSED else "exchange_cancelled"
+        recipients = [*_user_ids(exchange_id, COUNTED), meta["organizerId"]]
+        notified = notify.send(recipients, kind, meta, seed=f"{exchange_id}-terminated",
+                               created_at=meta.get("terminalAt") or clock.now_iso())
+
     if meta.get("GSI2PK") != keys.PURGE:  # normally already set by state_machine.transition
         purge_at = meta.get("purgeAt") or clock.iso(
             clock.parse(meta.get("terminalAt") or clock.now_iso()) + timedelta(days=config.PURGE_AFTER_DAYS))
@@ -615,7 +688,8 @@ def on_terminated(meta: dict, msg: dict) -> None:
                                UpdateExpression="SET GSI2PK = :pk, GSI2SK = :sk",
                                ExpressionAttributeValues={":pk": keys.PURGE, ":sk": f"{purge_at}#{exchange_id}"})
     logger.info("exchange terminated: cleaned up",
-                extra={"schedulesDeleted": deleted, "participantsReleased": released, "drawVoided": voided})
+                extra={"schedulesDeleted": deleted, "participantsReleased": released, "drawVoided": voided,
+                       "notified": notified})
 
 
 # ---------------------------------------------------------------- dispatch
@@ -630,6 +704,8 @@ HANDLERS = {
     "ROUND_RESPONSE": on_round_message,
     "ROUND_EXPIRED": on_round_message,
     "SOLVER_RETRY": on_solver_retry,
+    "NOTIFY_ALL": on_notify_all,
+    "REMINDER": on_reminder,
 }
 
 

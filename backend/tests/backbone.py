@@ -10,8 +10,9 @@ import json
 from datetime import timedelta
 
 from boto3.dynamodb.types import TypeSerializer
+from botocore.exceptions import ClientError
 
-from santa import clock, db, schedules
+from santa import clock, db, keys, schedules
 from tests.conftest import BACKEND, FakeContext, load_function
 from tests.helpers import create_exchange, items, join, join_and_confirm, make_user
 
@@ -19,6 +20,7 @@ _ser = TypeSerializer()
 ROUTER = load_function("stream_router")
 ENGINE = load_function("exchange_engine")
 SCHEDULER = load_function("scheduler")
+NOTIFIER = load_function("notifier")
 GROUP = "secret-santa-test"
 
 _spec = importlib.util.spec_from_file_location("solver_app_bb", BACKEND / "solver" / "app.py")
@@ -44,6 +46,26 @@ class LocalSolver:
         else:
             out = SOLVER.handler(event, None)
         return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(out).encode())}
+
+
+class FakeSes:
+    """Stands in for the SES v2 client: records emails; `fail` holds error codes to raise next."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.fail: list[str] = []
+
+    def send_email(self, **kwargs):
+        if self.fail:
+            raise ClientError({"Error": {"Code": self.fail.pop(0), "Message": "test failure"}}, "SendEmail")
+        self.sent.append(kwargs)
+        return {"MessageId": f"msg-{len(self.sent)}"}
+
+    def to(self, address: str) -> list[dict]:
+        return [m for m in self.sent if m["Destination"]["ToAddresses"] == [address]]
+
+    def kinds_to(self, address: str) -> list[str]:
+        return [m["Content"]["Template"]["TemplateName"].split("-", 2)[2] for m in self.to(address)]
 
 
 def stream_record(item: dict, seq: int) -> dict:
@@ -119,3 +141,40 @@ def setup_exchange(bb, active: int, joined_only: int = 0, **overrides) -> dict:
         assert status == 201, body
     pump(bb, ex["id"])
     return ex
+
+
+# ---------------------------------------------------------------- notifications (Phase 6)
+def route_notifications(bb, user_ids) -> dict:
+    """Feed NOTIF# items not yet seen (for these users) through the router, as the stream would."""
+    new = []
+    for u in user_ids:
+        for n in db.query_prefix(keys.user_pk(u), "NOTIF#", consistent=True)[0]:
+            if (n["PK"], n["SK"]) not in bb.routed_notifs:
+                bb.routed_notifs.add((n["PK"], n["SK"]))
+                new.append(n)
+    return ROUTER.handler({"Records": [stream_record(n, i) for i, n in enumerate(new)]}, FakeContext())
+
+
+def run_notifier(bb) -> int:
+    """One notifier pass over the notify queue (batch 10). Failed messages stay for SQS to retry."""
+    msgs = bb.sqs.receive_message(QueueUrl=bb.notify_url, MaxNumberOfMessages=10).get("Messages", [])
+    if not msgs:
+        return 0
+    resp = NOTIFIER.handler({"Records": [{"messageId": m["MessageId"], "body": m["Body"],
+                                          "eventSource": "aws:sqs"} for m in msgs]}, FakeContext())
+    failed = {f["itemIdentifier"] for f in resp["batchItemFailures"]}
+    for m in msgs:
+        if m["MessageId"] not in failed:
+            bb.sqs.delete_message(QueueUrl=bb.notify_url, ReceiptHandle=m["ReceiptHandle"])
+    return len(msgs)
+
+
+def deliver(bb, user_ids, passes: int = 10) -> None:
+    route_notifications(bb, user_ids)
+    for _ in range(passes):
+        if not run_notifier(bb):
+            return
+
+
+def notifications(user_id: str) -> list[dict]:
+    return db.query_prefix(keys.user_pk(user_id), "NOTIF#", consistent=True)[0]

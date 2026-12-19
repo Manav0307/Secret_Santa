@@ -72,9 +72,14 @@ def notification(
     *,
     exchange_id: str | None = None,
     data: dict[str, Any] | None = None,
+    notif_id: str | None = None,
+    created_at: str | None = None,
 ) -> dict:
-    """An in-app notification (emailed by fn-notifier from Phase 6). Never names a recipient."""
-    created, notif_id = clock.now_iso(), ids.new_id()
+    """An in-app notification (emailed by fn-notifier). Never names a recipient.
+
+    Pass notif_id + created_at (deterministic) to make a fan-out safe to repeat: the same keys.
+    """
+    created, notif_id = created_at or clock.now_iso(), notif_id or ids.new_id()
     item = {
         "PK": keys.user_pk(user_id),
         "SK": keys.notif_sk(created, notif_id),

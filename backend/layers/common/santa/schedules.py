@@ -31,6 +31,17 @@ SEND_NOW_WITHIN = timedelta(seconds=5)
 
 SOLVER_RETRY = "solver-retry"  # Phase 5: one-off, after a solver timeout
 
+# Phase 6 reminders (design §5.4): handled by the engine's REMINDER handler, which re-checks state.
+REMIND_REGISTRATION = "remind-registration"
+REMIND_DRAW = "remind-draw"
+REMIND_FINALIZE = "remind-finalize"
+REMIND_EXCHANGE = "remind-exchange"
+REMINDERS = (REMIND_REGISTRATION, REMIND_DRAW, REMIND_FINALIZE, REMIND_EXCHANGE)
+
+
+def consent_reminder_kind(cycle: int, rnd: int) -> str:
+    return f"remind-consent-{int(cycle):04d}-{int(rnd):04d}"
+
 
 def round_expire_kind(cycle: int, rnd: int) -> str:
     return f"round-{int(cycle):04d}-{int(rnd):04d}-expire"
@@ -41,6 +52,8 @@ def kind_type(kind: str) -> str:
         return KIND_TO_TYPE[kind]
     if kind == SOLVER_RETRY:
         return "SOLVER_RETRY"
+    if kind.startswith("remind-"):
+        return "REMINDER"
     if kind.startswith("round-") and kind.endswith("-expire"):
         return "ROUND_EXPIRED"
     raise ValueError(f"unknown schedule kind {kind}")
@@ -73,7 +86,27 @@ def desired(meta: dict) -> list[tuple[str, str]]:
     if status != sm.FINALIZED:
         out.append((PLANNING_CLOSE, meta["planningDeadline"]))
     out.append((COMPLETE, sm.complete_at(meta)))
-    return out
+    return out + _reminders(meta, auto_pending)
+
+
+def _before(iso: str, which: str) -> str:
+    return clock.iso(clock.parse(iso) - timedelta(hours=config.REMINDER_OFFSET_HOURS[which]))
+
+
+def _reminders(meta: dict, auto_pending) -> list[tuple[str, str]]:
+    """Reminders still ahead (a reminder whose time has passed is never sent late)."""
+    status, now = meta["status"], clock.now_iso()
+    reg, plan = meta["registrationDeadline"], meta["planningDeadline"]
+    out = []
+    if status == sm.REGISTRATION:
+        out.append((REMIND_REGISTRATION, _before(reg, "registration"), ""))
+    if status in (sm.REGISTRATION, sm.PLANNING) and auto_pending and meta["drawAutoStartAt"] > reg:
+        out.append((REMIND_DRAW, _before(meta["drawAutoStartAt"], "draw"), reg))
+    if status in (sm.REGISTRATION, sm.PLANNING, sm.DRAW_READY, sm.RESOLUTION_PENDING):
+        out.append((REMIND_FINALIZE, _before(plan, "finalize"), reg))
+    out.append((REMIND_EXCHANGE, _before(meta["exchangeAt"], "exchange"), plan))
+    # a reminder must be in the future and after the phase it belongs to has started
+    return [(kind, at) for kind, at, not_before in out if at > now and at > not_before]
 
 
 def send_now(exchange_id: str, body: str, dedup_id: str | None = None) -> None:
@@ -115,7 +148,7 @@ def upsert(exchange_id: str, kind: str, at_iso: str) -> str:
     return "scheduled"
 
 
-MANAGED = (REGISTRATION_CLOSE, DRAW_AUTOSTART, PLANNING_CLOSE, COMPLETE)  # kinds sync() owns
+MANAGED = (REGISTRATION_CLOSE, DRAW_AUTOSTART, PLANNING_CLOSE, COMPLETE, *REMINDERS)  # kinds sync() owns
 
 
 def delete(exchange_id: str, kind: str) -> bool:
