@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { NavLink, Outlet } from 'react-router'
+import { NavLink, Outlet, useLocation } from 'react-router'
 import { useMe } from '../../api/me'
 import { useAuth } from '../../auth/context'
 import { cn } from '../../lib/cn'
@@ -9,6 +9,7 @@ import { ProfileModal } from '../profile/ProfileModal'
 import { Drawer } from '../ui/Drawer'
 import { Icon } from '../ui/Icon'
 import { Brand } from './Brand'
+import { ErrorBoundary } from './ErrorBoundary'
 import { FestiveBackground } from './FestiveBackground'
 
 const NAV = [
@@ -104,6 +105,7 @@ function ProfileMenu({ name, onSettings }: { name: string; onSettings: () => voi
 export function AppShell({ children }: { children?: ReactNode }) {
   const me = useMe()
   const { signOut } = useAuth()
+  const { pathname } = useLocation()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const name = me.data?.displayName ?? ''
@@ -150,7 +152,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
         id="main"
         className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 flex-col gap-gutter-xl px-page-margin py-gutter-xl"
       >
-        {children ?? <Outlet />}
+        <ErrorBoundary resetKey={pathname}>{children ?? <Outlet />}</ErrorBoundary>
       </main>
 
       <Drawer open={mobileOpen} onClose={() => setMobileOpen(false)} side="left" title="Secret Santa">

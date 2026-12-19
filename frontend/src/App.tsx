@@ -6,7 +6,7 @@ import { DashboardPage } from './pages/DashboardPage'
 import { InvitePage } from './pages/InvitePage'
 import { LoginPage } from './pages/LoginPage'
 import { NotFoundPage } from './pages/NotFoundPage'
-import { WorkspacePage } from './pages/Placeholders'
+import { WorkspacePage } from './pages/Workspace/WorkspacePage'
 
 /** Routes (plan 8.1.4). Everything except /login needs a signed-in user. */
 export function AppRoutes() {

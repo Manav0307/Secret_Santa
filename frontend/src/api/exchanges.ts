@@ -1,7 +1,7 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from './client'
 import { queryKeys } from './queryClient'
-import type { CreateExchangeBody, CreateExchangeResponse, ExchangeView, MyExchange, Paged } from './types'
+import type { CreateExchangeBody, CreateExchangeResponse, MyExchange, Paged } from './types'
 
 export const MY_EXCHANGES_PAGE = 50
 
@@ -19,13 +19,7 @@ export function useMyExchanges() {
   })
 }
 
-/** `GET /exchanges/{id}`: summary, the viewer's permissions and (organizer) the invite link. */
-export function useExchange(id: string) {
-  return useQuery({
-    queryKey: queryKeys.exchange(id),
-    queryFn: ({ signal }) => api<ExchangeView>(`/exchanges/${encodeURIComponent(id)}`, { signal }),
-  })
-}
+// `GET /exchanges/{id}` lives in ./workspace (useWorkspaceExchange), with the workspace's polling.
 
 /** `POST /exchanges`. The server stays the authority on every rule. */
 export function useCreateExchange() {

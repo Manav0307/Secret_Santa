@@ -35,7 +35,8 @@ export function LocationProbe() {
 }
 
 interface Options {
-  route?: string
+  /** A URL, or a location with router state (e.g. what navigate() passed). */
+  route?: string | { pathname: string; search?: string; state?: unknown }
   path?: string
   auth?: AuthContextValue
   extraRoutes?: ReactNode

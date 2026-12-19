@@ -1,4 +1,12 @@
-import type { ExchangeStatus, InvitePreview, MyExchange, Notification, NotificationPage } from '../api/types'
+import type {
+  ExchangeStatus,
+  ExchangeView,
+  InvitePreview,
+  MyExchange,
+  Notification,
+  NotificationPage,
+  ViewerCan,
+} from '../api/types'
 
 const HOUR = 3_600_000
 
@@ -53,6 +61,62 @@ export function notificationPage(items: Notification[], extra: Partial<Notificat
     unreadCount: items.filter((n) => !n.read).length,
     unreadCountCapped: false,
     ...extra,
+  }
+}
+
+export const NO_PERMISSIONS: ViewerCan = {
+  join: false,
+  confirm: false,
+  withdraw: false,
+  editWishlist: false,
+  editRestrictions: false,
+  viewAssignment: false,
+  edit: false,
+  cancel: false,
+  manageParticipants: false,
+  rotateInvite: false,
+  startDraw: false,
+  finalize: false,
+  complete: false,
+}
+
+export type ViewOverrides =Omit<Partial<ExchangeView>, 'viewer'> & {
+  viewer?: Partial<Omit<ExchangeView['viewer'], 'can'>> & { can?: Partial<ViewerCan> }
+}
+
+/** `GET /exchanges/{id}` for an organizer who also participates, in REGISTRATION, unless overridden. */
+export function makeView(overrides: ViewOverrides = {}): ExchangeView {
+  const { viewer, ...rest } = overrides
+  return {
+    id: 'ex-1',
+    name: 'PDEU Friends Christmas Exchange',
+    description: null,
+    status: 'REGISTRATION',
+    phaseLabel: 'Registration',
+    organizerName: 'Manav Motiramani',
+    timezone: 'Asia/Kolkata',
+    budget: { min: 500, max: 1000, currency: 'INR' },
+    schedule: { registrationDurationHours: 120, planningDurationHours: 96, drawAutoStartHours: 24 },
+    deadlines: {
+      registration: iso(48),
+      planning: iso(144),
+      drawAutoStartAt: iso(72),
+      exchangeAt: iso(300),
+    },
+    consentWindowHours: 24,
+    maxParticipants: 50,
+    counts: { joined: 4, active: 3, withdrawn: 1 },
+    terminalReason: null,
+    version: 3,
+    draw: null,
+    ...rest,
+    viewer: {
+      isOrganizer: true,
+      participantId: 'p-me',
+      participationStatus: 'active',
+      ...viewer,
+      can: { ...NO_PERMISSIONS, ...viewer?.can },
+    },
   }
 }
 
