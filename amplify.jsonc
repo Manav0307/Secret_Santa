@@ -2,6 +2,8 @@
 // Amplify app settings; this file only adds what can't be set there.
 // Note: `aws amplifygen3 local init` / `local backend add` rewrite this file and drop spa_fallback.
 {
+  // Required: the Amplify app's name, exactly as shown in the Amplify console.
+  "name": "secret-santa",
   // Serve index.html (200) for client routes like /join/<code> and /exchanges/<id>.
   "spa_fallback": "/index.html"
 }
