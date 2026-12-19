@@ -1,0 +1,24 @@
+# Amplify console → Hosting → Custom headers (applies to every branch).
+# Replace <DEV_API_ORIGIN> and <PROD_API_ORIGIN> with each stack's API origin
+# (https://<api-id>.execute-api.ap-southeast-2.amazonaws.com, no path), then paste.
+# connect-src allows only the two APIs and Cognito; everything else is self-hosted.
+customHeaders:
+  - pattern: '**'
+    headers:
+      - key: 'Strict-Transport-Security'
+        value: 'max-age=31536000; includeSubDomains'
+      - key: 'Content-Security-Policy'
+        value: "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' <DEV_API_ORIGIN> <PROD_API_ORIGIN> https://cognito-idp.ap-southeast-2.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+      - key: 'X-Content-Type-Options'
+        value: 'nosniff'
+      - key: 'X-Frame-Options'
+        value: 'DENY'
+      - key: 'Referrer-Policy'
+        value: 'strict-origin-when-cross-origin'
+      - key: 'Permissions-Policy'
+        value: 'camera=(), microphone=(), geolocation=(), payment=()'
+  - pattern: 'assets/**'
+    headers:
+      # Vite file names contain a content hash, so they can be cached forever.
+      - key: 'Cache-Control'
+        value: 'public, max-age=31536000, immutable'

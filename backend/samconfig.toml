@@ -39,6 +39,6 @@ stack_name          = "secret-santa-prod"
 resolve_s3          = true
 resolve_image_repos = true
 capabilities        = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
-parameter_overrides = "Stage=prod AppBaseUrl=/secretsanta/prod/app-base-url"
+parameter_overrides = "Stage=prod AppBaseUrl=/secretsanta/prod/app-base-url CorsOrigins=/secretsanta/prod/cors-origins"
 tags                = "Project=SecretSanta Stage=prod Owner=Manav"
 confirm_changeset   = true    # always review prod changes before applying

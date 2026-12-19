@@ -1,0 +1,29 @@
+# AWS Amplify Hosting build spec (monorepo: the app lives in frontend/).
+# Branch `dev` builds against the dev stack, `main` against prod. The VITE_* values are
+# per-branch environment variables set in the Amplify console, never committed.
+# Rewrites and custom (security) headers are set in the console: see frontend/hosting/.
+version: 1
+applications:
+  - appRoot: frontend
+    frontend:
+      phases:
+        preBuild:
+          commands:
+            - nvm install 22 && nvm use 22   # Vite 8 needs Node >= 20.19
+            - node --version
+            - npm ci
+        build:
+          commands:
+            # Fail early if a branch is missing one of its environment variables.
+            - for v in VITE_API_URL VITE_USER_POOL_ID VITE_USER_POOL_CLIENT_ID VITE_STAGE; do if [ -z "$(printenv $v)" ]; then echo "Missing $v" && exit 1; fi; done
+            - npm run lint
+            - npm run typecheck
+            - npx vitest run
+            - npm run build
+      artifacts:
+        baseDirectory: dist
+        files:
+          - '**/*'
+      cache:
+        paths:
+          - node_modules/**/*

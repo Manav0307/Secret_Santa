@@ -16,7 +16,13 @@ Parameters:
   AppBaseUrl:
     Type: AWS::SSM::Parameter::Value<String>
     Default: /secretsanta/dev/app-base-url
-    Description: SSM parameter holding the frontend's base URL (CORS origin, links in emails).
+    Description: SSM parameter holding the frontend's base URL (invite and email links).
+  CorsOrigins:
+    Type: AWS::SSM::Parameter::Value<List<String>>
+    Default: /secretsanta/dev/cors-origins
+    Description: >-
+      SSM StringList of the exact browser origins allowed by CORS (never *).
+      dev: http://localhost:5173 plus the Amplify dev URL; prod: only the Amplify main URL.
 
 Conditions:
   IsProd: !Equals [!Ref Stage, prod]
@@ -285,9 +291,9 @@ Resources:
                 - [!Ref WebClient, !Ref CliTestsClient]
                 - [!Ref WebClient]
       CorsConfiguration:
-        # Exactly the app's origin from SSM (dev: http://localhost:5173). SAM can't handle !If
-        # here, so a second dev origin (localhost + Amplify URL) will be added in Phase 8.
-        AllowOrigins: [!Ref AppBaseUrl]
+        # Exact origins from SSM (StringList /secretsanta/<stage>/cors-origins). SAM can't handle
+        # !If here, so the per-stage list lives in SSM instead of a condition.
+        AllowOrigins: !Ref CorsOrigins
         AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
         AllowHeaders: [Authorization, Content-Type, Idempotency-Key, If-Match]
         ExposeHeaders: [ETag]
